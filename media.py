@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from bilibili_api.ass import _export_ass_from_xml
 from yt_dlp import YoutubeDL
 
+DEFAULT_LARGE_GIB = 10
 TZ = ZoneInfo("Asia/Shanghai")
 
 
@@ -123,7 +124,15 @@ def stream_size(streams, seconds):
 
 
 def download(
-    bv, page, dest, cookies, codec, episode_id=None, expected=0, approved=False
+    bv,
+    page,
+    dest,
+    cookies,
+    codec,
+    episode_id=None,
+    expected=0,
+    approved=False,
+    large_gib=DEFAULT_LARGE_GIB,
 ):
     blocked = 0
 
@@ -131,7 +140,7 @@ def download(
         nonlocal blocked
         streams = select(ctx["formats"], codec)
         size = stream_size(streams, ctx.get("duration") or expected)
-        if size >= 10 * 1024**3 and not approved:
+        if size >= large_gib * 1024**3 and not approved:
             blocked = size
             raise LargeStream(size)
         return iter(streams)

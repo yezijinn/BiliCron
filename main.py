@@ -41,7 +41,16 @@ from archive import (
     winners,
 )
 from join_parts import merge_short, xml_timeline
-from media import TZ, LargeStream, clean, convert, day, download, names
+from media import (
+    DEFAULT_LARGE_GIB,
+    TZ,
+    LargeStream,
+    clean,
+    convert,
+    day,
+    download,
+    names,
+)
 
 data = Path("data")
 logs = Path("logs")
@@ -124,6 +133,9 @@ class Config(Rules):
     path: str = "/downloads"
     limit: int = 10
     cron: str = "0 */4 * * *"
+    large_parts: int = Field(20, ge=1)
+    large_hours: float = Field(4, ge=0.01, allow_inf_nan=False)
+    large_gib: float = Field(DEFAULT_LARGE_GIB, ge=0.01, allow_inf_nan=False)
     refresh_days: int = Field(7, ge=0, le=90)
     jitter_seconds: int = Field(300, ge=0, le=1800)
     codec: Literal["HEVC", "AV1", "AVC"] = "HEVC"
@@ -481,6 +493,9 @@ async def state():
         lines = f.read().decode(errors="ignore").splitlines()[-100:]
     return dict(
         config=config(),
+        large_defaults=Config().model_dump(
+            include={"large_parts", "large_hours", "large_gib"}
+        ),
         active_layout=get("active_layout"),
         boards=boards(),
         social=social(),
@@ -804,6 +819,7 @@ async def part(v, info, p, target, cfg, archive=None):
                         info.get("episode_id"),
                         p.get("duration") or info.get("duration") or 0,
                         info.get("_approved", False),
+                        cfg.large_gib,
                     )
                     async with slots:
                         await asyncio.to_thread(
@@ -1157,23 +1173,16 @@ async def series_jobs(cfg, c, seen, batch):
                 and e.get("badge") in ("", "限免")
                 and e.get("cid")
             ]
-            if (
-                len(available) >= 20
-                or sum((e.get("duration") or 0) / 1000 for e in available) >= 14400
-            ):
-                available = [
-                    e for e in available if not complete(aid2bvid(e["aid"]), False)
-                ]
-            if (
-                len(available) >= 20
-                or sum((e.get("duration") or 0) / 1000 for e in available) >= 14400
-            ):
-                series_key = "season-" + key.rsplit("/", 1)[-1]
+            series_key = "season-" + key.rsplit("/", 1)[-1]
+            remaining = [
+                e for e in available if not complete(aid2bvid(e["aid"]), False)
+            ]
+            if remaining:
                 group = dict(
                     title=f"{name} Season {season}",
                     pages=[
                         dict(cid=e["cid"], duration=(e.get("duration") or 0) / 1000)
-                        for e in available
+                        for e in remaining
                     ],
                 )
                 if check_size(
@@ -1760,11 +1769,11 @@ def check_size(key, info, source, cfg, path, episode=None, season_line=None, act
     if info["_approved"]:
         return False
     reasons = []
-    if len(pages) >= 20:
+    if len(pages) >= cfg.large_parts:
         reasons.append("分集较多")
-    if seconds >= 14400:
+    if seconds / 3600 >= cfg.large_hours:
         reasons.append("总时长较长")
-    if size >= 10 * 1024**3:
+    if size >= cfg.large_gib * 1024**3:
         reasons.append("预计体积较大")
     if key in get("paused_videos", []):
         reasons.append("手动暂停")

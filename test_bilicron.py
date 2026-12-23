@@ -1048,7 +1048,8 @@ def test_confirm_large(tmp_path, monkeypatch):
         job.assert_awaited_once()
 
 
-def test_stream_size_limit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("gib,limit", [(11, 10), (0.5, 0.5)])
+def test_stream_size_limit(tmp_path, monkeypatch, gib, limit):
     class Probe:
         def __init__(self, opts):
             self.opts = opts
@@ -1067,7 +1068,7 @@ def test_stream_size_limit(tmp_path, monkeypatch):
                             format_id="1",
                             vcodec="avc1",
                             acodec="aac",
-                            filesize=11 * 1024**3,
+                            filesize=gib * 1024**3,
                         )
                     ]
                 )
@@ -1076,5 +1077,58 @@ def test_stream_size_limit(tmp_path, monkeypatch):
 
     monkeypatch.setattr(media, "YoutubeDL", Probe)
     with pytest.raises(media.LargeStream):
-        media.download("bv", 1, tmp_path / "out.mkv", tmp_path / "cookies.txt", "HEVC")
+        media.download(
+            "bv",
+            1,
+            tmp_path / "out.mkv",
+            tmp_path / "cookies.txt",
+            "HEVC",
+            large_gib=limit,
+        )
     assert not list(tmp_path.iterdir())
+
+
+def test_large_settings_persist(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    defaults = dict(large_parts=20, large_hours=4, large_gib=10)
+    custom = dict(large_parts=3, large_hours=0.5, large_gib=1.25)
+    with TestClient(main.app) as client:
+        client.headers.update({"X-BiliCron": "1"})
+        main.put("config", {"limit": 7})
+        state = client.get("/state").json()
+        assert state["large_defaults"] == defaults
+        assert all(state["config"][k] == v for k, v in defaults.items())
+        assert client.post("/config", json={**state["config"], **custom}).is_success
+        for bad in [
+            dict(large_parts=0),
+            dict(large_parts=1.2),
+            dict(large_hours=-1),
+            dict(large_gib=0),
+            dict(large_hours="inf"),
+        ]:
+            assert client.post("/config", json=bad).status_code == 422
+    with TestClient(main.app) as client:
+        state = client.get("/state").json()
+        assert all(state["config"][k] == v for k, v in custom.items())
+        assert state["config"]["limit"] == 7
+
+
+@pytest.mark.parametrize("count,seconds,size", [(2, 30, 0), (1, 1800, 0), (1, 2, 0.25)])
+def test_custom_limits_keep_pending(tmp_path, monkeypatch, count, seconds, size):
+    state = {}
+    monkeypatch.setattr(main, "get", state.get)
+    monkeypatch.setattr(main, "put", state.__setitem__)
+    info = dict(
+        title="A",
+        pages=[
+            dict(cid=i, duration=seconds, size=size * 1024**3) for i in range(count)
+        ],
+    )
+    assert not main.check_size("BV1", info, "like", main.Config(), tmp_path)
+    lowered = main.Config(large_parts=2, large_hours=0.5, large_gib=0.25)
+    assert main.check_size("BV1", info, "like", lowered, tmp_path)
+    token = state["warnings"]["BV1"]["token"]
+    assert main.check_size("BV1", info, "like", main.Config(), tmp_path)
+    assert state["warnings"]["BV1"]["token"] == token

@@ -334,6 +334,28 @@
       font-size: 12px;
       color: var(--light);
     }
+    .limits {
+      border: 1px solid #334155;
+      border-radius: 10px;
+      min-width: 0;
+      margin: 18px 0;
+      padding: 14px;
+    }
+    .limits legend {
+      font-weight: 600;
+      padding: 0 7px;
+    }
+    .limitFields {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+      gap: 14px;
+      margin-bottom: 12px;
+    }
+    .limitFields input {
+      width: 100%;
+      display: block;
+      margin-top: 6px;
+    }
   </style>
   <header>
     <div class="bar">
@@ -388,8 +410,7 @@
             id="directResult"
             style="display: block; overflow-wrap: anywhere; margin-top: 10px"
             aria-live="polite"
-            >已有视频自动跳过，未命中其他分类的投稿放进「独立下载」。达到 20 集
-            / P、4 小时或预计 10 GiB 时暂停等待确认。</small
+            >已有视频自动跳过，未命中其他分类的投稿放进「独立下载」。大任务确认条件可在「下载设置」中修改。</small
           >
           <div id="pausedVideos" class="actions"></div>
         </form>
@@ -618,6 +639,41 @@
               新关注默认停用</label
             ><small>始终保存原生 XML 弹幕，日期与条数取交集</small>
           </div>
+          <fieldset class="limits">
+            <legend>大任务下载确认</legend>
+            <div class="limitFields">
+              <label
+                >分 P 数量（集 / P）<input
+                  name="large_parts"
+                  type="number"
+                  required
+                  min="1"
+                  step="1"
+              /></label>
+              <label
+                >总时长（小时）<input
+                  name="large_hours"
+                  type="number"
+                  required
+                  min="0.01"
+                  step="any"
+              /></label>
+              <label
+                >预计下载体积（GiB）<input
+                  name="large_gib"
+                  type="number"
+                  required
+                  min="0.01"
+                  step="any"
+              /></label>
+            </div>
+            <div class="row">
+              <small
+                >达到任一条件就暂停，等待勾选确认。保存后从下次检查生效，已暂停的任务不会自动恢复。</small
+              >
+              <button type="button" id="resetLimits">恢复这三项默认值</button>
+            </div>
+          </fieldset>
           <button class="primary">保存设置</button>
         </form>
       </article>
@@ -1017,6 +1073,12 @@
       $("seriesResult").textContent = "";
     };
     seriesInput.onpaste = () => setTimeout(previewSeries, 0);
+    $("resetLimits").onclick = () => {
+      const fields = $("cfg").elements;
+      for (const [key, value] of Object.entries(state.large_defaults))
+        fields[key].value = value;
+      notify("已恢复默认值，点击保存设置后生效");
+    };
     $("cfg").onsubmit = async (e) => {
       e.preventDefault();
       await api("config", read(e.target));
