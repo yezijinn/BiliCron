@@ -49,6 +49,8 @@ log = logging.getLogger("bilicron")
 log.setLevel(logging.INFO)
 scheduler = AsyncIOScheduler(timezone=TZ)
 task = None
+manual_pending = False
+progress = ""
 qr_sessions = {}
 account_lock = asyncio.Lock()
 
@@ -201,7 +203,9 @@ def trigger(c):
 
 @asynccontextmanager
 async def lifespan(app):
-    global scheduler, account_lock, task
+    global scheduler, account_lock, task, manual_pending, progress
+    manual_pending = False
+    progress = ""
     task = None
     scheduler = AsyncIOScheduler(timezone=TZ)
     account_lock = asyncio.Lock()
@@ -459,6 +463,8 @@ async def state():
         profile=get("profile", {}),
         subs=subscriptions(),
         running=busy(),
+        manual_pending=manual_pending,
+        progress=progress if busy() else "",
         next=nxt.strftime("%m-%d %H:%M:%S") if nxt else "-",
         logs=lines,
         parts=history(),
@@ -516,6 +522,7 @@ class DownloadBatch:
 
     def __init__(self):
         self.jobs = []
+        self.processed = 0
         self.reserved = set()
         self.stop = False
         self.access = asyncio.Lock()
@@ -540,11 +547,14 @@ class DownloadBatch:
         jobs = iter(self.jobs)
 
         async def worker():
+            global progress
             for bv, job in jobs:
                 if self.stop:
                     return
                 try:
+                    progress = f"下载中 · {bv} · 已处理 {self.processed} 条"
                     await job()
+                    self.processed += 1
                 except Exception as e:
                     log.error("%s 下载失败 %s", bv, reason(e))
                     if "风控" in reason(e):
@@ -831,7 +841,7 @@ async def fetch_xml(v, cid, xml, make_ass, segments=""):
             f.unlink(missing_ok=True)
 
 
-async def refresh_recent(c, cfg):
+async def refresh_recent(c, cfg, before=None):
     window = cfg.refresh_days * 86400
     if not window:
         log.info("弹幕仅首次下载，不进行定期更新")
@@ -839,7 +849,7 @@ async def refresh_recent(c, cfg):
     now = time.time()
     rows = sql(
         "select rowid,* from parts where video=1 and downloaded>? and downloaded<=? order by downloaded",
-        (now - window, now),
+        (now - window, now if before is None else before),
     )
     count = 0
     for r in rows:
@@ -1206,7 +1216,10 @@ async def process(
             raise
 
 
-async def run(sync_only, resume=False):
+async def run(sync_only, resume=False, manual=False):
+    global progress
+    progress = "正在检查订阅"
+    started = time.time()
     cfg = config()
     c = cred()
     log.info("开始%s", "同步关注" if sync_only else "检查订阅")
@@ -1221,13 +1234,20 @@ async def run(sync_only, resume=False):
         if sync_only:
             return
         sources = [s for s in subscriptions() if s["enabled"]]
-        snapshots = get("snapshots", {}) if resume else await collect_boards(boards())
-        if not resume:
+        snapshots = (
+            get("snapshots", {})
+            if resume
+            else {}
+            if manual
+            else await collect_boards(boards())
+        )
+        if not resume and not manual:
+            progress = "正在更新弹幕"
             await refresh_recent(c, cfg)
         seen = set()
         batch = DownloadBatch()
         completed = {}
-        if resume:
+        if resume or manual:
             # Only skip intact single-page files from this interrupted batch.
             for r in sql(
                 "select p.path,p.bvid,a.source,a.folder from parts p join archives a on a.bvid=p.bvid where p.error=''"
@@ -1244,8 +1264,16 @@ async def run(sync_only, resume=False):
                 ):
                     continue
                 completed[r["bvid"]] = r["source"]
-        for s in sources:
+
+        async def flush():
+            if batch.jobs:
+                await batch.execute()
+                batch.jobs.clear()
+
+        for i, s in enumerate(sources, 1):
             uid = s["uid"]
+            label = f"检查订阅 {i}/{len(sources)} · {s['name'] or uid}"
+            progress = label
             log.info("检查 UID %s", uid)
             try:
                 u = user.User(uid, credential=c)
@@ -1257,25 +1285,39 @@ async def run(sync_only, resume=False):
                         seen.add(x["bvid"])
                         continue
                     await process(x["bvid"], target, c, cfg, seen, uid, batch=batch)
+                    if manual and len(batch.jobs) >= 4:
+                        await flush()
+                        progress = label
             except Exception as e:
                 log.error("UID %s 检查失败 %s", uid, reason(e))
                 if "风控" in reason(e):
                     return
+        if manual:
+            await flush()
+            progress = "正在获取榜单"
+            snapshots = await collect_boards(boards())
         picks = winners(snapshots)
         log.info(
             "榜单共 %d 个席位，去重后还需检查 %d 个 BV",
             sum(map(len, snapshots.values())),
             len(set(picks) - seen),
         )
-        for bv, source in picks.items():
+        for i, (bv, source) in enumerate(picks.items(), 1):
+            progress = f"检查榜单 {i}/{len(picks)}"
             if completed.get(bv) == source:
                 seen.add(bv)
                 continue
             await process(
                 bv, directory(cfg.path), c, cfg, seen, source=source, batch=batch
             )
+            if manual and len(batch.jobs) >= 4:
+                await flush()
+        progress = "正在检查番剧"
         await series_jobs(cfg, c, seen, batch)
-        await batch.execute()
+        await flush()
+        if manual:
+            progress = "正在更新旧视频弹幕"
+            await refresh_recent(c, cfg, started)
         log.info("本次共检查 %d 个不同 BV", len(seen))
     except Exception as e:
         log.error("任务提前结束 %s", reason(e))
@@ -1300,3 +1342,26 @@ async def start(sync_only=False, resume=False):
 async def launch(sync: bool = False, resume: bool = False):
     if not await start(sync, resume):
         raise HTTPException(409, "已有任务进行中")
+
+
+@app.post("/manual")
+async def trigger_manual():
+    global task, manual_pending
+    if manual_pending:
+        return {"queued": True}
+    previous = task if busy() else None
+    manual_pending = previous is not None
+
+    async def dispatch():
+        global manual_pending
+        if previous:
+            try:
+                await previous
+            except Exception as exc:
+                log.error("上一轮任务异常 %s", reason(exc))
+            finally:
+                manual_pending = False
+        await run(False, manual=True)
+
+    task = asyncio.create_task(dispatch())
+    return {"queued": previous is not None}

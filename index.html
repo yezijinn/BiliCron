@@ -435,9 +435,13 @@
             <input id="search" placeholder="搜索昵称或 UID" /><button id="sync">
               同步关注</button
             ><button onclick="edit()">＋ 添加 UP 主</button
-            ><button id="run" class="primary">▷ 立即运行</button>
+            ><button id="run" title="按定时任务的顺序运行一次">
+              ▷ 立即运行
+            </button>
+            <button id="manual" class="primary">手动触发检查和下载</button>
           </div>
         </div>
+        <p id="manualState" aria-live="polite"></p>
         <div class="scroll">
           <table>
             <thead>
@@ -768,6 +772,17 @@
         state.subs.filter((s) => s.enabled).length + " / " + state.subs.length;
       $("counts").textContent =
         c.total - c.errors - c.pending + " / " + c.errors;
+      $("manual").disabled = state.manual_pending;
+      $("manualState").textContent =
+        (state.progress ||
+          (state.running
+            ? "任务执行中"
+            : "手动检查优先下载订阅，最后刷新旧弹幕")) +
+        (state.manual_pending
+          ? " · 已排队，本轮结束后自动补查"
+          : state.running
+            ? " · 点击手动检查可排队一次"
+            : "");
       $("run").disabled = $("sync").disabled = state.running;
       $("nick").textContent = p.valid
         ? p.name + (p.vip ? " · 大会员" : "")
@@ -872,6 +887,17 @@
       await api("config", read(e.target));
       notify("设置已保存");
       refresh();
+    };
+    $("manual").onclick = async () => {
+      $("manual").disabled = true;
+      try {
+        const result = await api("manual", {});
+        notify(
+          result.queued ? "已排队，本轮结束后自动检查" : "已开始检查并下载",
+        );
+      } finally {
+        refresh();
+      }
     };
     for (let id of ["run", "sync", "check"])
       $(id).onclick = async () => {

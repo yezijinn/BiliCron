@@ -738,3 +738,72 @@ def test_auto_follow(monkeypatch, tmp_path):
     assert [c.kwargs["episode"][1]["id"] for c in process.await_args_list] == [2, 3]
     assert len(asyncio.run(main.resolve_series("ep2"))[2]) == 1
     assert len(asyncio.run(main.resolve_series("ss9"))[2]) == 3
+
+
+def test_manual_queue(monkeypatch):
+    async def check():
+        gate = asyncio.Event()
+        monkeypatch.setattr(main, "task", asyncio.create_task(gate.wait()))
+        monkeypatch.setattr(main, "manual_pending", False)
+        work = AsyncMock()
+        monkeypatch.setattr(main, "run", work)
+        assert (await main.trigger_manual())["queued"]
+        assert (await main.trigger_manual())["queued"]
+        await asyncio.sleep(0)
+        work.assert_not_awaited()
+        gate.set()
+        await main.task
+        work.assert_awaited_once_with(False, manual=True)
+        assert not main.busy() and not main.manual_pending
+        assert not (await main.trigger_manual())["queued"]
+        await main.task
+        assert work.await_count == 2
+
+    asyncio.run(check())
+
+
+def test_manual_priority(monkeypatch):
+    events = []
+
+    async def posts(*args):
+        for i in range(5):
+            events.append("check")
+            yield {"bvid": str(i)}
+
+    async def process(bv, *args, batch, **kwargs):
+        async def job():
+            events.append("download")
+
+        batch.jobs.append((bv, job))
+
+    async def boards(*args):
+        events.append("boards")
+        return {}
+
+    async def refresh(*args):
+        events.append("refresh")
+
+    monkeypatch.setattr(main, "config", main.Config)
+    monkeypatch.setattr(main, "sql", lambda *_: [])
+    monkeypatch.setattr(main, "get", lambda *_: "flat")
+    monkeypatch.setattr(main, "boards", main.Boards)
+    monkeypatch.setattr(main, "cred", lambda: None)
+    monkeypatch.setattr(main.user, "User", lambda *a, **k: None)
+    monkeypatch.setattr(main, "posts", posts)
+    monkeypatch.setattr(
+        main,
+        "subscriptions",
+        lambda: [
+            dict(uid=1, name="A", enabled=True, clear_date=True, limit=5, path="")
+        ],
+    )
+    monkeypatch.setattr(main, "process", process)
+    monkeypatch.setattr(main, "collect_boards", boards)
+    monkeypatch.setattr(main, "refresh_recent", refresh)
+    asyncio.run(main.run(False, manual=True))
+    assert events == ["check"] * 4 + ["download"] * 4 + [
+        "check",
+        "download",
+        "boards",
+        "refresh",
+    ]
