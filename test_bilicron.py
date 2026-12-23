@@ -633,7 +633,11 @@ def test_series_rules():
     cfg = main.Config(
         series="https://www.bilibili.com/bangumi/play/ep100367?from=test\nep100367\nss5786 | 猫咪日常 | 2"
     )
-    assert cfg.series.splitlines() == ["ep100367 |  | 1", "ss5786 | 猫咪日常 | 2"]
+    assert cfg.series.splitlines() == [
+        "https://www.bilibili.com/bangumi/play/ep100367",
+        "ep100367",
+        "ss5786 | 猫咪日常 | 2",
+    ]
     for bad in ("https://other.example/ep1", "ss1|剧名|0", "ep1|剧名|-2"):
         with pytest.raises(ValueError):
             main.Config(series=bad)
@@ -647,6 +651,8 @@ def test_episode_path():
 
 
 def test_free_only(monkeypatch):
+    monkeypatch.setattr(main, "sql", lambda *_: [])
+
     class Show:
         def __init__(self, **kw):
             pass
@@ -667,3 +673,68 @@ def test_free_only(monkeypatch):
     monkeypatch.setattr(main, "process", process)
     asyncio.run(main.series_jobs(main.Config(series="ss1|剧|2"), None, set(), None))
     assert [x.kwargs["episode"][1]["id"] for x in process.await_args_list] == [1, 3]
+
+
+def test_windows_paths(tmp_path):
+    import sqlite3
+
+    from archive import available_base
+
+    assert media.clean(r'A\/:*?"<>|B') == "A" + "_" * 9 + "B"
+    for reserved in ["CON", "nul.txt", "AUX .mkv", "com1", "LPT²", "PRN", "CONOUT$"]:
+        assert media.clean(reserved) == "_" + reserved
+    assert media.clean(" .. ") == "未命名"
+    assert media.clean("中文. ") == "中文"
+    assert media.clean("A/B") == media.clean("A?B") == "A_B"
+    with sqlite3.connect(":memory:") as db:
+        db.execute("create table archives(folder text)")
+        base = tmp_path / "A_B_20261201"
+        base.with_suffix(".xml").touch()
+        assert available_base(db, base).name == "A_B_2_20261201"
+    assert len(media.clean("猫" * 200).encode()) <= 155
+
+
+def test_auto_follow(monkeypatch, tmp_path):
+    eps = [
+        dict(
+            title=str(i + 25), id=i, cid=i, aid=i, status=2, badge="", long_title="标题"
+        )
+        for i in range(1, 3)
+    ]
+
+    class Show:
+        def __init__(self, **kw):
+            pass
+
+        async def get_episode_list(self):
+            return {"main_section": {"episodes": eps}}
+
+        async def get_raw(self):
+            return (
+                {
+                    "title": "示例 第二季",
+                    "series": {"series_title": "示例"},
+                    "season_id": 9,
+                    "seasons": [{"season_id": 9, "season_title": "第二季"}],
+                },
+                None,
+            )
+
+    monkeypatch.setattr(main.bangumi, "Bangumi", Show)
+    monkeypatch.setattr(main, "pause", AsyncMock())
+    cfg = main.Config(series="https://www.bilibili.com/bangumi/play/ep2?share=1")
+    assert asyncio.run(main.preview_series(cfg)) == ["S02E02-标题-示例 · 从此集追更"]
+    done = {}
+    monkeypatch.setattr(main, "sql", lambda q, args: done.get(args[0], []))
+    process = AsyncMock()
+    monkeypatch.setattr(main, "process", process)
+    asyncio.run(main.series_jobs(cfg, None, set(), None))
+    assert process.await_count == 1
+    for ext in ("mkv", "jpg", "xml", "ass"):
+        (tmp_path / ("ep2." + ext)).write_bytes(b"ok")
+    done[2] = [dict(path=str(tmp_path / "ep2.mkv"), error="")]
+    eps.append(dict(eps[-1], id=3, cid=3, aid=3, title="28"))
+    asyncio.run(main.series_jobs(cfg, None, set(), None))
+    assert [c.kwargs["episode"][1]["id"] for c in process.await_args_list] == [2, 3]
+    assert len(asyncio.run(main.resolve_series("ep2"))[2]) == 1
+    assert len(asyncio.run(main.resolve_series("ss9"))[2]) == 3

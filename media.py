@@ -18,6 +18,12 @@ def day(ts):
 
 def clean(s):
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f%]', "_", s).strip(" .")
+    if re.fullmatch(
+        r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]",
+        s.partition(".")[0].rstrip(),
+        re.I,
+    ):
+        s = "_" + s
     return s.encode()[:155].decode(errors="ignore").rstrip(" .") or "未命名"
 
 

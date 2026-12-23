@@ -488,14 +488,19 @@
             >免费番剧 · 每行一条<textarea
               name="series"
               rows="3"
-              placeholder="ep100367 | 猫咪日常 | 1"
+              placeholder="https://www.bilibili.com/bangumi/play/ep100367"
             ></textarea
             ><small
-              >单集填 ep 号，整季填 ss 号，也可粘贴番剧播放链接。用 |
-              分隔剧名与季号，省略时采用站内名称和第 1
-              季。整季会下载全部可用免费正片，不受投稿条数限制。清空并保存可停用。</small
+              >粘贴播放链接自动识别剧名、季号和集号。单集链接从该集追更，整季链接下载全部免费正片。只下单集请填纯
+              ep 号。可在行尾加 | 剧名 | 季号 修正。保存后定时检查。</small
             ></label
           >
+          <button type="button" id="previewSeries">识别番剧</button>
+          <div
+            id="seriesResult"
+            style="white-space: pre-wrap; overflow-wrap: anywhere"
+            aria-live="polite"
+          ></div>
           <div class="grid">
             <label>下载目录<input name="path" required /></label
             ><label>五段 Cron · 周一为 0<input name="cron" required /></label>
@@ -844,6 +849,24 @@
       notify("榜单设置已保存，下次运行生效");
       refresh();
     };
+    const seriesInput = $("cfg").elements.series;
+    async function previewSeries() {
+      const series = seriesInput.value;
+      $("seriesResult").textContent = "正在识别…";
+      try {
+        const result = await api("series-preview", { series });
+        if (seriesInput.value === series)
+          $("seriesResult").textContent = result.join("\n");
+      } catch (error) {
+        if (seriesInput.value === series)
+          $("seriesResult").textContent = error.message;
+      }
+    }
+    $("previewSeries").onclick = previewSeries;
+    seriesInput.oninput = () => {
+      $("seriesResult").textContent = "";
+    };
+    seriesInput.onpaste = () => setTimeout(previewSeries, 0);
     $("cfg").onsubmit = async (e) => {
       e.preventDefault();
       await api("config", read(e.target));

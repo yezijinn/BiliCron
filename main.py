@@ -79,7 +79,7 @@ class Rules(BaseModel):
 def series_rule(line):
     key, *fields = [x.strip() for x in line.split("|")]
     match = re.fullmatch(
-        r"(?:https?://www\.bilibili\.com/bangumi/play/)?((?:ss|ep)[1-9]\d{0,11})/?(?:[?#].*)?",
+        r"(?:https?://(?:www\.|m\.)?bilibili\.com/bangumi/play/)?((?:ss|ep)[1-9]\d{0,11})/?(?:[?#].*)?",
         key,
     )
     if (
@@ -89,9 +89,10 @@ def series_rule(line):
     ):
         raise ValueError("番剧格式为 ep100367 或 ss5786 | 猫咪日常 | 1")
     return (
-        match[1],
+        ("https://www.bilibili.com/bangumi/play/" if key.startswith("http") else "")
+        + match[1],
         fields[0] if fields else "",
-        int(fields[1]) if len(fields) == 2 else 1,
+        int(fields[1]) if len(fields) == 2 else None,
     )
 
 
@@ -105,7 +106,11 @@ class Config(Rules):
         for line in value.splitlines():
             if line.strip():
                 key, name, season = series_rule(line)
-                rows.append(f"{key} | {name} | {season}")
+                rows.append(
+                    f"{key} | {name} | {season}"
+                    if season
+                    else (f"{key} | {name}" if name else key)
+                )
         return "\n".join(dict.fromkeys(rows))
 
     path: str = "/downloads"
@@ -983,22 +988,114 @@ def episode_path(show, season, e):
     )
 
 
+def season_number(label):
+    match = re.search(
+        r"第\s*([一二三四五六七八九十两0-9]+)\s*[季期]|\bSeason\s*(\d+)|\bS(\d+)\b",
+        label,
+        re.I,
+    )
+    if not match:
+        return None
+    value = next(x for x in match.groups() if x).replace("两", "二")
+    if value.isdecimal():
+        return int(value)
+    digits = "零一二三四五六七八九"
+    if "十" in value:
+        left, _, right = value.partition("十")
+        if len(left) <= 1 and len(right) <= 1 and "十" not in right:
+            return (digits.index(left) if left else 1) * 10 + digits.index(right)
+    if len(value) == 1:
+        return digits.index(value)
+    return None
+
+
+def series_metadata(raw):
+    title = raw.get("title") or raw["season_title"]
+    label = next(
+        (
+            x.get("season_title", "")
+            for x in raw.get("seasons") or []
+            if x.get("season_id") == raw.get("season_id")
+        ),
+        "",
+    )
+    season = season_number(label) or season_number(title) or 1
+    name = (
+        (raw.get("series") or {}).get("series_title")
+        if season_number(label) or season_number(title)
+        else None
+    )
+    name = (
+        name
+        or re.sub(
+            r"\s*(?:第\s*[一二三四五六七八九十两0-9]+\s*[季期]|Season\s*\d+|\bS\d+)\s*$",
+            "",
+            title,
+            flags=re.I,
+        ).strip()
+        or title
+    )
+    return name, season
+
+
+async def resolve_series(line):
+    key, name, season = series_rule(line)
+    token = key.rsplit("/", 1)[-1]
+    ep = token.startswith("ep")
+    num = int(token[2:])
+    b = bangumi.Bangumi(**({"epid": num} if ep else {"ssid": num}))
+    eps = (await b.get_episode_list())["main_section"]["episodes"]
+    if not name or not season:
+        detected, n = series_metadata((await b.get_raw())[0])
+        name = name or detected
+        season = season or n
+    eps = [dict(e) for e in eps if re.fullmatch(r"[0-9]{1,5}", str(e.get("title", "")))]
+    if not eps:
+        raise ValueError("没有数字集号的正片")
+    if season > 1 and int(eps[0]["title"]) > 1:
+        offset = int(eps[0]["title"]) - 1
+        for e in eps:
+            e["title"] = str(int(e["title"]) - offset)
+    if ep:
+        pos = next((i for i, e in enumerate(eps) if e["id"] == num), None)
+        if pos is None:
+            raise ValueError("未找到该集正片")
+        eps = eps[pos:] if key.startswith("https://") else eps[pos : pos + 1]
+    return name, season, eps
+
+
+@app.post("/series-preview")
+async def preview_series(cfg: Config):
+    results = []
+    for line in cfg.series.splitlines():
+        if results:
+            await pause()
+        try:
+            name, season, eps = await resolve_series(line)
+            key = series_rule(line)[0]
+            mode = (
+                "仅本集"
+                if key.startswith("ep")
+                else "从此集追更"
+                if "/ep" in key
+                else "整季追更"
+            )
+            results.append(f"{episode_path(name, season, eps[0]).name} · {mode}")
+        except Exception as exc:
+            results.append("暂时无法识别，请检查正片链接")
+            if "风控" in reason(exc):
+                break
+    return results
+
+
 async def series_jobs(cfg, c, seen, batch):
     for line in cfg.series.splitlines():
-        key, name, season = series_rule(line)
+        key = series_rule(line)[0]
         try:
             await pause()
-            single = key.startswith("ep")
-            num = int(key[2:])
-            b = bangumi.Bangumi(**({"epid": num} if single else {"ssid": num}))
-            await pause()
-            eps = (await b.get_episode_list())["main_section"]["episodes"]
-            if not name:
-                name = (await b.get_raw())[0]["title"]
+            name, season, eps = await resolve_series(line)
             count = 0
             for e in eps:
-                if single and e["id"] != num:
-                    continue
                 if (
                     e.get("status") != 2
                     or e.get("badge") not in ("", "限免")
@@ -1007,6 +1104,18 @@ async def series_jobs(cfg, c, seen, batch):
                 ):
                     continue
                 count += 1
+                rows = sql("select path,error from parts where cid=?", (e["cid"],))
+                if any(
+                    not r["error"]
+                    and all(
+                        exists(Path(r["path"]).with_suffix(ext))
+                        for ext in [Path(r["path"]).suffix, ".xml"]
+                        + ([".ass"] if cfg.ass else [])
+                        + ([".jpg"] if cfg.cover else [])
+                    )
+                    for r in rows
+                ):
+                    continue
                 await process(
                     aid2bvid(e["aid"]),
                     directory(cfg.path),
