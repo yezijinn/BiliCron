@@ -107,7 +107,35 @@ def mux(files, out):
     subprocess.run(args, check=True, capture_output=True)
 
 
-def download(bv, page, dest, cookies, codec, episode_id=None, expected=0):
+class LargeStream(Exception):
+    pass
+
+
+def stream_size(streams, seconds):
+    return sum(
+        max(
+            f.get("filesize") or 0,
+            f.get("filesize_approx") or 0,
+            (f.get("tbr") or 0) * 125 * seconds,
+        )
+        for f in streams
+    )
+
+
+def download(
+    bv, page, dest, cookies, codec, episode_id=None, expected=0, approved=False
+):
+    blocked = 0
+
+    def checked_formats(ctx):
+        nonlocal blocked
+        streams = select(ctx["formats"], codec)
+        size = stream_size(streams, ctx.get("duration") or expected)
+        if size >= 10 * 1024**3 and not approved:
+            blocked = size
+            raise LargeStream(size)
+        return iter(streams)
+
     folder = dest.parent
     prefix = ".bilicron-" + secrets.token_hex(10) + "-"
     try:
@@ -119,7 +147,7 @@ def download(bv, page, dest, cookies, codec, episode_id=None, expected=0):
             retries=3,
             concurrent_fragment_downloads=1,
             sleep_interval_requests=random.uniform(1, 3),
-            format=lambda ctx: iter(select(ctx["formats"], codec)),
+            format=checked_formats,
             fixup="never",
             outtmpl=str(folder).replace("%", "%%")
             + "/"
@@ -157,6 +185,10 @@ def download(bv, page, dest, cookies, codec, episode_id=None, expected=0):
             if abs(actual - expected) > max(2, expected * 0.02):
                 raise ValueError("剧集时长异常")
         out.replace(dest)
+    except Exception:
+        if blocked:
+            raise LargeStream(blocked) from None
+        raise
     finally:
         for f in folder.glob(prefix + "*"):
             if f.is_file():

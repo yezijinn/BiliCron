@@ -388,8 +388,10 @@
             id="directResult"
             style="display: block; overflow-wrap: anywhere; margin-top: 10px"
             aria-live="polite"
-            >已有视频自动跳过，未命中其他分类的投稿放进「独立下载」。</small
+            >已有视频自动跳过，未命中其他分类的投稿放进「独立下载」。达到 20 集
+            / P、4 小时或预计 10 GiB 时暂停等待确认。</small
           >
+          <div id="pausedVideos" class="actions"></div>
         </form>
       </article>
       <article>
@@ -814,6 +816,61 @@
         state.subs.filter((s) => s.enabled).length + " / " + state.subs.length;
       $("counts").textContent =
         c.total - c.errors - c.pending + " / " + c.errors;
+      const warningStamp = JSON.stringify(state.warnings);
+      if ($("pausedVideos").dataset.stamp !== warningStamp) {
+        const panel = $("pausedVideos");
+        panel.dataset.stamp = warningStamp;
+        panel.replaceChildren();
+        for (const w of state.warnings || []) {
+          const box = document.createElement("div");
+          box.style.cssText =
+            "width:100%;background:#372a1e;border:1px solid #a16b32;border-radius:8px;padding:14px;color:#ffc17e;margin-top:10px;overflow-wrap:anywhere";
+          const title = document.createElement("strong");
+          title.textContent = "⚠ 待确认 · " + w.reason + " · " + w.title;
+          const desc = document.createElement("p");
+          desc.textContent =
+            w.key +
+            " · " +
+            w.count +
+            " 集 / P · " +
+            (w.seconds / 3600).toFixed(1) +
+            " 小时 · 预计 " +
+            w.gib +
+            " GiB（估算） · 磁盘剩余 " +
+            w.free +
+            " GiB（检查时）";
+          const label = document.createElement("label");
+          const check = document.createElement("input");
+          check.type = "checkbox";
+          check.autocomplete = "off";
+          check.checked = false;
+          label.append(check, " 我确认下载此任务　");
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.disabled = true;
+          btn.textContent = "确认下载";
+          check.onchange = () => {
+            btn.disabled = !check.checked;
+          };
+          btn.onclick = async () => {
+            if (!check.checked) return;
+            btn.disabled = true;
+            try {
+              const result = await api("confirm-video/" + w.key, {
+                confirmed: true,
+                token: w.token,
+              });
+              currentBV = result.bvid;
+              notify(result.message);
+            } finally {
+              check.checked = false;
+              refresh();
+            }
+          };
+          box.append(title, desc, label, btn);
+          panel.append(box);
+        }
+      }
       $("socialNow").disabled = state.running;
       if (currentBV && state.quick?.[currentBV])
         $("directResult").textContent =

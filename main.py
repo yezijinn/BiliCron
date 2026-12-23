@@ -41,7 +41,7 @@ from archive import (
     winners,
 )
 from join_parts import merge_short, xml_timeline
-from media import TZ, clean, convert, day, download, names
+from media import TZ, LargeStream, clean, convert, day, download, names
 
 data = Path("data")
 logs = Path("logs")
@@ -485,6 +485,7 @@ async def state():
         boards=boards(),
         social=social(),
         quick=quick_status,
+        warnings=warnings_for_ui(),
         snapshots=get("snapshots", {}),
         profile=get("profile", {}),
         subs=subscriptions(),
@@ -800,9 +801,9 @@ async def part(v, info, p, target, cfg, archive=None):
                     await pause()
                 if f == movie:
                     extra = (
-                        (info["episode_id"], info["duration"])
-                        if info.get("episode_id")
-                        else ()
+                        info.get("episode_id"),
+                        p.get("duration") or info.get("duration") or 0,
+                        info.get("_approved", False),
                     )
                     async with slots:
                         await asyncio.to_thread(
@@ -823,6 +824,18 @@ async def part(v, info, p, target, cfg, archive=None):
                         await cover(info["pic"], jpg)
                 if not exists(f):
                     raise ValueError("空文件")
+            except LargeStream as exc:
+                check_size(
+                    bv,
+                    info,
+                    info["_source"],
+                    cfg,
+                    folder,
+                    info.get("_episode"),
+                    actual=exc.args[0],
+                )
+                record("等待大任务确认")
+                return
             except Exception as e:
                 errors.append(stage + " " + reason(e))
                 if "风控" in errors[-1]:
@@ -1002,6 +1015,8 @@ async def upgrade_parts(pending):
 async def download_post(v, info, target, cfg, archive):
     for page in info["pages"]:
         await part(v, info, page, target, cfg, archive)
+        if info["bvid"] in get("warnings", {}):
+            return
     if len(info["pages"]) > 1:
         await try_merge(archive, info["bvid"], info["pages"], cfg)
 
@@ -1135,6 +1150,41 @@ async def series_jobs(cfg, c, seen, batch):
         try:
             await pause()
             name, season, eps = await resolve_series(line)
+            available = [
+                e
+                for e in eps
+                if e.get("status") == 2
+                and e.get("badge") in ("", "限免")
+                and e.get("cid")
+            ]
+            if (
+                len(available) >= 20
+                or sum((e.get("duration") or 0) / 1000 for e in available) >= 14400
+            ):
+                available = [
+                    e for e in available if not complete(aid2bvid(e["aid"]), False)
+                ]
+            if (
+                len(available) >= 20
+                or sum((e.get("duration") or 0) / 1000 for e in available) >= 14400
+            ):
+                series_key = "season-" + key.rsplit("/", 1)[-1]
+                group = dict(
+                    title=f"{name} Season {season}",
+                    pages=[
+                        dict(cid=e["cid"], duration=(e.get("duration") or 0) / 1000)
+                        for e in available
+                    ],
+                )
+                if check_size(
+                    series_key,
+                    group,
+                    "series",
+                    cfg,
+                    directory(cfg.path),
+                    season_line=line,
+                ):
+                    continue
             count = 0
             for e in eps:
                 if (
@@ -1190,6 +1240,9 @@ async def process(
     episode=None,
     prepared=None,
 ):
+    if not episode and not prepared and bv in quick_tasks:
+        log.info("%s 已暂停或正在单独下载，本轮跳过", bv)
+        return
     async with video_lock(bv):
         return await process_locked(
             bv, target, c, cfg, seen, uid, source, batch, episode, prepared
@@ -1281,6 +1334,9 @@ async def process_locked(
                 log.warning("%s 分 P 列表变更，已保留原合并视频，请核对", bv)
                 return
             await part(v, {**info, "pages": pages[:1]}, pages[0], target, cfg, archive)
+            return
+        info.update(_source=source, _episode=episode)
+        if missing_media(pages) and check_size(bv, info, source, cfg, archive, episode):
             return
         job = partial(download_post, v, info, target, cfg, archive)
         missing = missing_media(pages) if batch is not None else set()
@@ -1485,7 +1541,7 @@ def complete(bv, full=True):
     )
 
 
-async def social_jobs(c, cfg, seen, batch):
+async def social_jobs(c, cfg, seen, batch, pending_only=False):
     global progress
     settings = social()
     if not c or not c.has_sessdata():
@@ -1505,11 +1561,15 @@ async def social_jobs(c, cfg, seen, batch):
         old = get(key, {})
         try:
             items = (
-                await feeds.favorites(uid, c, pause, old.get("stamp"))
-                if source == "favorite"
-                else await feeds.likes(uid, c, pause)
+                None
+                if pending_only
+                else (
+                    await feeds.favorites(uid, c, pause, old.get("stamp"))
+                    if source == "favorite"
+                    else await feeds.likes(uid, c, pause)
+                )
             )
-            state = feeds.advance(source, old, items)
+            state = old if pending_only else feeds.advance(source, old, items)
             put(key, state)
         except Exception as e:
             log.error("%s读取失败，保留上次进度 · %s", label, reason(e))
@@ -1534,11 +1594,11 @@ def finish_social(batch):
             put(key, state)
 
 
-async def social_only():
+async def social_only(pending_only=False):
     global progress
     try:
         batch = DownloadBatch()
-        await social_jobs(cred(), config(), set(), batch)
+        await social_jobs(cred(), config(), set(), batch, pending_only)
         await batch.execute()
         finish_social(batch)
     except Exception as ex:
@@ -1548,13 +1608,13 @@ async def social_only():
 
 
 @app.post("/social-run")
-async def start_social():
+async def start_social(pending_only: bool = False):
     global task
     if busy():
         raise HTTPException(409, "已有任务运行，请稍后重试")
     if not cred().has_sessdata():
         raise HTTPException(400, "请先绑定 B 站账号")
-    task = asyncio.create_task(social_only())
+    task = asyncio.create_task(social_only(pending_only))
 
 
 class Direct(BaseModel):
@@ -1580,6 +1640,8 @@ async def direct(req: Direct):
         raise HTTPException(
             400, "无法识别，请粘贴一条 B 站视频链接、b23.tv 短链或 BV 号"
         )
+    if bv in get("warnings", {}) or bv in get("paused_videos", []):
+        return dict(bvid=bv, message="大任务已暂停，请在待确认列表核对后再下载")
     if bv in quick_tasks or video_lock(bv).locked():
         return dict(bvid=bv, message="该视频正在处理，请勿重复提交")
     if complete(bv, False):
@@ -1613,7 +1675,9 @@ async def direct(req: Direct):
                 prepared=(v, info),
             )
             rows = sql("select path,error from parts where bvid=?", (bv,))
-            if complete(bv, False):
+            if bv in get("warnings", {}):
+                quick_status[bv] = "大任务已暂停，请核对下方的下载确认"
+            elif complete(bv, False):
                 quick_status[bv] = (
                     ("下载完成" if complete(bv) else "视频已保存，外挂文件待重试")
                     + " · "
@@ -1641,3 +1705,151 @@ async def direct(req: Direct):
     quick_status[bv] = "正在识别视频"
     quick_tasks[bv] = asyncio.create_task(start_video())
     return dict(bvid=bv, message="已立即启动", started=True)
+
+
+def warnings_for_ui():
+    return [
+        dict(
+            key=k,
+            **{
+                field: item[field]
+                for field in (
+                    "title",
+                    "count",
+                    "seconds",
+                    "gib",
+                    "free",
+                    "token",
+                    "reason",
+                )
+            },
+        )
+        for k, item in get("warnings", {}).items()
+    ]
+
+
+def check_size(key, info, source, cfg, path, episode=None, season_line=None, actual=0):
+    pages = info["pages"]
+    seconds = int(
+        sum(p.get("duration") or 0 for p in pages) or info.get("duration") or 0
+    )
+    # Use conservative video + audio profiles when the actual stream size is unknown.
+    height = (info.get("dimension") or {}).get("height", 0)
+    mbps = 60 if height > 2160 else 24 if height > 1080 else 6
+    estimate = seconds * mbps * 125000
+    if key in get("paused_videos", []):
+        samples = sql("select page,path from parts where bvid=? and video=1", (key,))
+        measured = [
+            (Path(r["path"]).stat().st_size, pages[r["page"] - 1].get("duration") or 0)
+            for r in samples
+            if r["page"] <= len(pages) and exists(Path(r["path"]))
+        ]
+        if sum(d for _, d in measured) > 0:
+            estimate = (
+                seconds * sum(n for n, _ in measured) / sum(d for _, d in measured)
+            )
+    size = max(actual, sum(p.get("size") or 0 for p in pages), estimate)
+    sig = [cfg.codec, [p["cid"] for p in pages], seconds]
+    approved = get("approved:" + key)
+    info["_approved"] = approved == sig or bool(
+        season_line
+        and approved
+        and approved[0] == cfg.codec
+        and set(sig[1]).issubset(approved[1])
+    )
+    if info["_approved"]:
+        return False
+    reasons = []
+    if len(pages) >= 20:
+        reasons.append("分集较多")
+    if seconds >= 14400:
+        reasons.append("总时长较长")
+    if size >= 10 * 1024**3:
+        reasons.append("预计体积较大")
+    if key in get("paused_videos", []):
+        reasons.append("手动暂停")
+    pending = get("warnings", {})
+    if not reasons and key not in pending:
+        return False
+    if pending.get(key, {}).get("sig") == sig:
+        return True
+    while not path.exists():
+        path = path.parent
+    pending[key] = dict(
+        title=info["title"],
+        count=len(pages),
+        seconds=seconds,
+        gib=round(size / 1024**3, 1),
+        free=round(shutil.disk_usage(path).free / 1024**3, 1),
+        sig=sig,
+        token=secrets.token_hex(16),
+        source=source,
+        reason="、".join(reasons) or "内容有变更",
+        episode=[str(episode[0]), episode[1]] if episode else None,
+        line=season_line,
+    )
+    put("warnings", pending)
+    log.warning("%s 共 %d 集或分 P，等待用户确认，未启动下载", key, len(pages))
+    return True
+
+
+class Confirmation(BaseModel):
+    token: str
+    confirmed: Literal[True]
+
+
+@app.post("/confirm-video/{key}")
+async def confirm_video(key: str, body: Confirmation):
+    pending = get("warnings", {})
+    item = pending.get(key)
+    if not item or item["token"] != body.token:
+        raise HTTPException(409, "确认已失效，请刷新页面")
+    if len(quick_tasks) >= 2 or key in quick_tasks:
+        raise HTTPException(409, "已有下载任务，请稍后重试")
+    if item["line"] and item["line"] not in config().series.splitlines():
+        raise HTTPException(409, "该番剧订阅已移除")
+    put("approved:" + key, item["sig"])
+    put("paused_videos", [x for x in get("paused_videos", []) if x != key])
+    del pending[key]
+    put("warnings", pending)
+
+    async def resume():
+        try:
+            cfg = config()
+            c = cred()
+            if item["line"]:
+                batch = DownloadBatch()
+                await series_jobs(
+                    cfg.model_copy(update={"series": item["line"]}), c, set(), batch
+                )
+                await batch.execute()
+            else:
+                e = item["episode"]
+                episode = (Path(e[0]), e[1]) if e else None
+                async with video_lock(key):
+                    await process_locked(
+                        key,
+                        directory(cfg.path),
+                        c,
+                        cfg,
+                        set(),
+                        None,
+                        item["source"],
+                        None,
+                        episode,
+                        None,
+                    )
+            quick_status[key] = (
+                "任务规模变化，请重新确认"
+                if key in get("warnings", {})
+                else "已处理，请查看下载记录"
+            )
+        except Exception as ex:
+            log.error("确认后下载失败 %s %s", key, reason(ex))
+            quick_status[key] = "下载失败，请查看日志"
+        finally:
+            quick_tasks.pop(key, None)
+
+    quick_status[key] = "已确认，准备下载"
+    quick_tasks[key] = asyncio.create_task(resume())
+    return dict(bvid=key, message="已确认，准备下载")

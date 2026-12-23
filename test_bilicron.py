@@ -967,3 +967,114 @@ def test_activity_classification(monkeypatch):
         v.has_liked.return_value = liked
         assert asyncio.run(main.direct_source(v, info, c)) == expected
     assert asyncio.run(main.direct_source(v, dict(info, bvid="other"), c)) == "direct"
+
+
+@pytest.mark.parametrize(
+    "pages,seconds,size,blocked",
+    [
+        (19, 60, 1, False),
+        (20, 60, 1, True),
+        (1, 14400, 0, True),
+        (1, 1, 10 * 1024**3, True),
+    ],
+)
+def test_large_thresholds(tmp_path, monkeypatch, pages, seconds, size, blocked):
+    state = {}
+    monkeypatch.setattr(main, "get", state.get)
+    monkeypatch.setattr(main, "put", state.__setitem__)
+    info = dict(
+        title="A",
+        pages=[dict(cid=i, duration=seconds, size=size) for i in range(pages)],
+    )
+    assert main.check_size("BV1", info, "like", main.Config(), tmp_path) == blocked
+    if blocked:
+        item = state["warnings"]["BV1"]
+        assert item["count"] == pages
+        assert main.check_size("BV1", info, "like", main.Config(), tmp_path)
+        assert item == state["warnings"]["BV1"]
+        state["approved:BV1"] = item["sig"]
+        assert not main.check_size("BV1", info, "like", main.Config(), tmp_path)
+        info["pages"][0]["cid"] = 999
+        assert main.check_size("BV1", info, "like", main.Config(), tmp_path)
+
+
+def test_confirm_large(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    monkeypatch.setattr(main, "pause", AsyncMock())
+    bv = "BV15KU6z3EpN"
+    info = dict(
+        bvid=bv,
+        pubdate=1704067200,
+        owner=dict(name="甲", mid=55),
+        title="大任务",
+        pages=[dict(page=1, cid=7, part="一", duration=14400)],
+    )
+    v = AsyncMock()
+    v.get_info.return_value = info
+    monkeypatch.setattr(main.video, "Video", lambda **kw: v)
+    job = AsyncMock()
+    monkeypatch.setattr(main, "download_post", job)
+    with TestClient(main.app) as client:
+        client.headers.update({"X-BiliCron": "1"})
+        asyncio.run(
+            main.process(bv, main.root, None, main.config(), set(), source="favorite")
+        )
+        job.assert_not_awaited()
+        warning = client.get("/state").json()["warnings"][0]
+        assert "暂停" in client.post("/direct", json={"text": bv}).json()["message"]
+        url = "/confirm-video/" + bv
+        assert (
+            client.post(
+                url, json={"token": warning["token"], "confirmed": False}
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(url, json={"token": "invalid", "confirmed": True}).status_code
+            == 409
+        )
+        job.assert_not_awaited()
+        body = {"token": warning["token"], "confirmed": True}
+        assert client.post(url, json=body).is_success
+        assert client.post(url, json=body).status_code == 409
+        import time
+
+        for _ in range(100):
+            if not main.quick_tasks:
+                break
+            time.sleep(0.01)
+        job.assert_awaited_once()
+
+
+def test_stream_size_limit(tmp_path, monkeypatch):
+    class Probe:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def extract_info(self, *args, **kw):
+            self.opts["format"](
+                dict(
+                    formats=[
+                        dict(
+                            format_id="1",
+                            vcodec="avc1",
+                            acodec="aac",
+                            filesize=11 * 1024**3,
+                        )
+                    ]
+                )
+            )
+            pytest.fail("不应开始传输")
+
+    monkeypatch.setattr(media, "YoutubeDL", Probe)
+    with pytest.raises(media.LargeStream):
+        media.download("bv", 1, tmp_path / "out.mkv", tmp_path / "cookies.txt", "HEVC")
+    assert not list(tmp_path.iterdir())
