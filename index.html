@@ -390,7 +390,8 @@
     </div>
     <nav>
       <button class="on">订阅管理</button><button>下载记录</button
-      ><button>下载设置</button><button>账号绑定</button>
+      ><button>下载设置</button><button>账号绑定</button
+      ><button>资源清理</button>
     </nav>
     <section>
       <article>
@@ -707,6 +708,91 @@
         </div>
       </article>
     </section>
+    <section hidden>
+      <article>
+        <div class="row">
+          <h2>资源清理</h2>
+          <div class="actions">
+            <button id="scanDisk">刷新</button
+            ><button id="syncDisk">一键整理记录</button>
+          </div>
+        </div>
+        <small
+          >仅核对已登记文件。整理会更新数据库中的文件状态，不移动、不删除文件。缺失或路径冲突的资源请先人工核对。</small
+        >
+        <div class="actions" id="filters" style="margin: 16px 0">
+          <input id="findDisk" placeholder="搜索标题、BV 号或路径" /><select
+            id="folderDisk"
+            style="max-width: 240px"
+          ></select>
+          <label
+            >下载日期 <input id="fromDisk" type="date" /> 至
+            <input id="toDisk" type="date"
+          /></label>
+          <select id="orderDisk">
+            <option value="size">占用最大</option>
+            <option value="old">最早下载</option>
+            <option value="new">最近下载</option>
+            <option value="title">标题顺序</option>
+          </select>
+          <label><input id="brokenDisk" type="checkbox" />仅异常</label>
+        </div>
+        <div class="row">
+          <strong class="green" id="diskStats"></strong>
+          <div class="actions">
+            <select id="modeDisk">
+              <option value="cover">仅封面</option>
+              <option value="ass">仅 ASS</option>
+              <option value="xml">仅 XML</option>
+              <option value="extras">全部外挂及封面</option>
+              <option value="all">整条投稿（含全部分 P）</option>
+            </select>
+            <button class="pink" id="previewDisk" disabled>预览清理</button>
+          </div>
+        </div>
+        <div class="scroll" style="max-height: 55vh; margin-top: 12px">
+          <table>
+            <thead>
+              <tr>
+                <th>
+                  <input
+                    id="allDisk"
+                    aria-label="全选筛选结果"
+                    type="checkbox"
+                  />
+                </th>
+                <th>视频 / 路径</th>
+                <th>下载日期</th>
+                <th>视频</th>
+                <th>外挂与封面</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody id="diskRows"></tbody>
+          </table>
+        </div>
+        <details>
+          <summary id="excludedCount"></summary>
+          <div id="excluded"></div>
+        </details>
+      </article>
+    </section>
+    <dialog id="deleteDisk">
+      <h2 class="pink">永久删除硬盘文件</h2>
+      <p id="deleteSummary"></p>
+      <pre
+        id="deleteList"
+        style="max-height: 34vh; white-space: pre-wrap; overflow-wrap: anywhere"
+      ></pre>
+      <label
+        ><input type="checkbox" id="deleteCheck" />
+        已核对清单，确认永久删除，不经过回收站</label
+      >
+      <div class="row" style="margin-top: 14px">
+        <button id="cancelDisk">取消</button
+        ><button class="pink" id="commitDisk" disabled>永久删除</button>
+      </div>
+    </dialog>
     <article>
       <div class="row">
         <h2>运行日志</h2>
@@ -761,6 +847,7 @@
       poll,
       first = true;
     function tab(n) {
+      if (n === 4) loadDisk();
       all("section").forEach((v, i) => (v.hidden = i !== n));
       all("nav button").forEach((v, i) => v.classList.toggle("on", i === n));
     }
@@ -819,6 +906,180 @@
         else td.textContent = x;
       }
     }
+    let resources = [],
+      visibleDisk = [],
+      diskToken = "";
+    const sizeText = (n) =>
+      n >= 1073741824
+        ? (n / 1073741824).toFixed(2) + " GiB"
+        : n >= 1048576
+          ? (n / 1048576).toFixed(1) + " MiB"
+          : n
+            ? Math.ceil(n / 1024) + " KiB"
+            : "—";
+    const totalSize = (g) => Object.values(g.sizes).reduce((a, b) => a + b, 0);
+    const dayDisk = (g) =>
+      g.date
+        ? new Date((g.date + 28800) * 1000).toISOString().slice(0, 10)
+        : "";
+    const selectedDisk = () => visibleDisk.filter((g) => g.check.checked);
+    function summarizeDisk() {
+      const sel = selectedDisk(),
+        mode = $("modeDisk").value;
+      const reclaim = sel.reduce(
+        (a, g) =>
+          a +
+          (mode === "all"
+            ? totalSize(g)
+            : mode === "extras"
+              ? totalSize(g) - g.sizes.video
+              : g.sizes[mode]),
+        0,
+      );
+      $("diskStats").textContent =
+        visibleDisk.length +
+        " 条 · " +
+        sizeText(visibleDisk.reduce((a, g) => a + totalSize(g), 0)) +
+        "　已选 " +
+        sel.length +
+        " 条 · 可清理 " +
+        sizeText(reclaim);
+      $("previewDisk").disabled = !sel.length || sel.length > 1000;
+      $("allDisk").checked =
+        sel.length > 0 &&
+        visibleDisk.every((g) => g.check.disabled || g.check.checked);
+      $("allDisk").indeterminate = sel.length > 0 && !$("allDisk").checked;
+    }
+    function renderDisk() {
+      const q = $("findDisk").value.toLowerCase(),
+        folder = $("folderDisk").value,
+        a = $("fromDisk").value,
+        b = $("toDisk").value;
+      visibleDisk = resources.filter(
+        (g) =>
+          (g.title + g.bv + g.folder).toLowerCase().includes(q) &&
+          (!folder || g.folder === folder) &&
+          (!a || dayDisk(g) >= a) &&
+          (!b || (dayDisk(g) && dayDisk(g) <= b)) &&
+          (!$("brokenDisk").checked || g.missing || g.changed || g.unsafe),
+      );
+      visibleDisk.sort(
+        {
+          size: (a, b) => totalSize(b) - totalSize(a),
+          old: (a, b) => a.date - b.date,
+          new: (a, b) => b.date - a.date,
+          title: (a, b) => a.title.localeCompare(b.title, "zh"),
+        }[$("orderDisk").value],
+      );
+      $("diskRows").replaceChildren();
+      for (const g of visibleDisk) {
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.disabled =
+          g.unsafe || !!(g.missing && $("modeDisk").value === "all");
+        check.onchange = summarizeDisk;
+        g.check = check;
+        const title = document.createElement("div");
+        title.textContent = g.title;
+        title.style.whiteSpace = "normal";
+        const sub = document.createElement("small");
+        sub.textContent = g.bv + " · " + g.parts + " P · " + g.folder;
+        title.append(document.createElement("br"), sub);
+        row("diskRows", [
+          check,
+          title,
+          dayDisk(g) || "—",
+          sizeText(g.sizes.video),
+          sizeText(totalSize(g) - g.sizes.video),
+          g.unsafe
+            ? "路径冲突"
+            : g.missing
+              ? "视频缺失"
+              : g.changed
+                ? "待同步"
+                : "正常",
+        ]);
+      }
+      summarizeDisk();
+    }
+    async function loadDisk() {
+      const result = await api("resources");
+      resources = result.items;
+      const folder = $("folderDisk"),
+        previous = folder.value;
+      folder.replaceChildren(new Option("全部目录", ""));
+      for (const path of [...new Set(resources.map((g) => g.folder))].sort())
+        folder.add(new Option(path, path));
+      folder.value = previous;
+      if (folder.selectedIndex < 0) folder.selectedIndex = 0;
+      $("excludedCount").textContent =
+        "已清理，阻止重下 · " + Object.keys(result.removed).length;
+      $("excluded").replaceChildren();
+      for (const [bv, title] of Object.entries(result.removed)) {
+        const btn = document.createElement("button");
+        btn.textContent = "解除限制";
+        btn.onclick = async () => {
+          await api("cleanup/allow/" + bv, {});
+          await loadDisk();
+        };
+        const line = document.createElement("p");
+        line.append(btn, "　" + bv + " · " + title);
+        $("excluded").append(line);
+      }
+      renderDisk();
+    }
+    $("filters").oninput = renderDisk;
+    $("modeDisk").onchange = renderDisk;
+    $("allDisk").onchange = () => {
+      for (const g of visibleDisk)
+        if (!g.check.disabled) g.check.checked = $("allDisk").checked;
+      summarizeDisk();
+    };
+    $("scanDisk").onclick = loadDisk;
+    $("syncDisk").onclick = async () => {
+      const n = await api("cleanup/sync", {});
+      notify("已同步 " + n + " 条记录，未移动或删除文件");
+      await loadDisk();
+      refresh();
+    };
+    $("previewDisk").onclick = async () => {
+      const mode = $("modeDisk").value,
+        ids = selectedDisk().map((g) => g.bv);
+      const plan = await api("cleanup/preview", { mode, ids });
+      diskToken = plan.token;
+      $("deleteSummary").textContent =
+        ids.length +
+        " 条投稿 · " +
+        plan.files.length +
+        " 个文件 · " +
+        sizeText(plan.size) +
+        "。" +
+        (mode === "all"
+          ? "整条删除后阻止重下，可手动解除。"
+          : "保留视频。外挂或封面可能在下次任务中重新下载。");
+      $("deleteList").textContent = plan.files.join("\n");
+      $("deleteCheck").checked = false;
+      $("commitDisk").disabled = true;
+      $("deleteDisk").showModal();
+    };
+    $("deleteCheck").onchange = () => {
+      $("commitDisk").disabled = !$("deleteCheck").checked;
+    };
+    $("cancelDisk").onclick = () => $("deleteDisk").close();
+    $("commitDisk").onclick = async () => {
+      if (!$("deleteCheck").checked) return;
+      $("commitDisk").disabled = true;
+      $("deleteDisk").close();
+      const r = await api("cleanup/delete", {
+        token: diskToken,
+        confirmed: true,
+      });
+      notify("已删除 " + r.count + " 个文件");
+      if (r.failed.length)
+        alert("以下暂存文件未能删除：" + r.failed.join("\n"));
+      await loadDisk();
+      refresh();
+    };
     function render() {
       $("subs").replaceChildren();
       for (let s of state.subs) {

@@ -1132,3 +1132,54 @@ def test_custom_limits_keep_pending(tmp_path, monkeypatch, count, seconds, size)
     token = state["warnings"]["BV1"]["token"]
     assert main.check_size("BV1", info, "like", main.Config(), tmp_path)
     assert state["warnings"]["BV1"]["token"] == token
+
+
+def test_cleanup(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    with TestClient(main.app) as client:
+        client.headers.update({"X-BiliCron": "1"})
+        bv = "BV15KU6z3EpN"
+        path = main.root / "trip.mkv"
+        for ext in (".mkv", ".xml", ".jpg", ".txt"):
+            path.with_suffix(ext).write_bytes(b"file")
+        main.sql(
+            "insert into parts(bvid,cid,page,path,title,video,xml,ass,cover,error) values(?,1,1,?,'trip',1,1,1,1,'')",
+            (bv, str(path)),
+        )
+        main.sql(
+            "insert into archives values(?,'sub',?)", (bv, str(path.with_suffix("")))
+        )
+        assert client.get("/resources").json()["items"][0]["changed"] == 1
+        assert client.post("/cleanup/sync", json={}).json() == 1
+
+        def preview(mode):
+            return client.post(
+                "/cleanup/preview", json=dict(ids=[bv], mode=mode)
+            ).json()["token"]
+
+        def delete(token):
+            return client.post(
+                "/cleanup/delete", json=dict(token=token, confirmed=True)
+            )
+
+        token = preview("cover")
+        assert (
+            client.post(
+                "/cleanup/delete", json=dict(token=token, confirmed=False)
+            ).status_code
+            == 422
+        )
+        assert delete(token).json()["count"] == 1
+        assert delete(token).status_code == 409
+        token = preview("all")
+        path.write_bytes(b"changed")
+        assert delete(token).status_code == 409 and path.exists()
+        assert delete(preview("all")).json()["count"] == 2
+        assert not path.exists() and path.with_suffix(".txt").exists()
+        assert not main.sql("select * from archives")
+        assert bv in client.get("/resources").json()["removed"]
+        assert "已清理" in client.post("/direct", json={"text": bv}).json()["message"]
+        assert client.post("/cleanup/allow/" + bv, json={}).is_success
+        assert not main.get("removed")

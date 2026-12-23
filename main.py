@@ -1249,6 +1249,8 @@ async def process(
     episode=None,
     prepared=None,
 ):
+    if bv in get("removed", {}):
+        return
     if not episode and not prepared and bv in quick_tasks:
         log.info("%s 已暂停或正在单独下载，本轮跳过", bv)
         return
@@ -1599,7 +1601,11 @@ def finish_social(batch):
     for key in getattr(batch, "social_keys", []):
         state = get(key, {})
         if state:
-            state["pending"] = [bv for bv in state["pending"] if not complete(bv)]
+            state["pending"] = [
+                bv
+                for bv in state["pending"]
+                if not complete(bv) and bv not in get("removed", {})
+            ]
             put(key, state)
 
 
@@ -1649,6 +1655,8 @@ async def direct(req: Direct):
         raise HTTPException(
             400, "无法识别，请粘贴一条 B 站视频链接、b23.tv 短链或 BV 号"
         )
+    if bv in get("removed", {}):
+        return dict(bvid=bv, message="已清理并阻止重下，请在资源清理中解除")
     if bv in get("warnings", {}) or bv in get("paused_videos", []):
         return dict(bvid=bv, message="大任务已暂停，请在待确认列表核对后再下载")
     if bv in quick_tasks or video_lock(bv).locked():
@@ -1862,3 +1870,226 @@ async def confirm_video(key: str, body: Confirmation):
     quick_status[key] = "已确认，准备下载"
     quick_tasks[key] = asyncio.create_task(resume())
     return dict(bvid=key, message="已确认，准备下载")
+
+
+# Cleanup operates only on tracked paths. Clients never supply filesystem paths.
+cleanup_plans = {}
+KINDS = ("video", "xml", "ass", "cover")
+
+
+def inventory():
+    groups = {}
+    owners = {}
+    for r in sql("select * from parts order by bvid,page"):
+        bv = r["bvid"]
+        p = Path(r["path"])
+        g = groups.setdefault(
+            bv,
+            dict(
+                bv=bv,
+                title=r["title"] or p.stem,
+                folder=str(p.parent),
+                date=0,
+                parts=0,
+                missing=0,
+                unsafe=False,
+                files={},
+                updates=[],
+            ),
+        )
+        g["date"] = max(g["date"], r["downloaded"] or 0)
+        g["parts"] += len(json.loads(r["segments"] or "[]")) or 1
+        if (
+            p.suffix.lower() not in (".mp4", ".mkv")
+            or not p.is_relative_to(root)
+            or ".." in p.parts
+        ):
+            g["unsafe"] = True
+            continue
+        flags = []
+        for kind, f in zip(
+            KINDS,
+            (p, p.with_suffix(".xml"), p.with_suffix(".ass"), p.with_suffix(".jpg")),
+        ):
+            if owners.setdefault(f, bv) != bv:
+                g["unsafe"] = groups[owners[f]]["unsafe"] = True
+            try:
+                if (
+                    f.resolve() != f
+                    or f.is_symlink()
+                    or (f.exists() and not f.is_file())
+                ):
+                    g["unsafe"] = True
+                    break
+                st = f.stat()
+            except FileNotFoundError:
+                flags.append(0)
+                continue
+            except (OSError, RuntimeError):
+                g["unsafe"] = True
+                break
+            flags.append(int(bool(r[kind]) and st.st_size > 0))
+            if r[kind] or kind == "video":
+                g["files"][str(f)] = (
+                    kind,
+                    st.st_size,
+                    st.st_dev,
+                    st.st_ino,
+                    st.st_mtime_ns,
+                )
+        if len(flags) == 4:
+            g["missing"] += not flags[0]
+            if flags != [r[k] for k in KINDS]:
+                g["updates"].append((*flags, bv, r["cid"], r["page"]))
+    return groups
+
+
+def guard_cleanup(req):
+    if busy() or quick_tasks:
+        raise HTTPException(409, "正在执行任务，请结束后再清理")
+    origin = req.headers.get("origin")
+    if origin and origin != str(req.base_url).rstrip("/"):
+        raise HTTPException(403, "仅允许同源操作")
+
+
+@app.get("/resources")
+async def resources():
+    groups = await asyncio.to_thread(inventory)
+    items = []
+    for g in groups.values():
+        files = g.pop("files")
+        g["changed"] = len(g.pop("updates"))
+        g["sizes"] = {k: sum(v[1] for v in files.values() if v[0] == k) for k in KINDS}
+        items.append(g)
+    return dict(items=items, removed=get("removed", {}))
+
+
+class Selection(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=1000)
+    mode: Literal["all", "cover", "ass", "xml", "extras"]
+
+
+def cleanup_files(selection):
+    groups = inventory()
+    files = {}
+    titles = {}
+    for bv in selection.ids:
+        g = groups.get(bv)
+        if not g or g["unsafe"]:
+            raise HTTPException(409, "路径冲突或记录已变化，请重新核对")
+        if g["missing"] and selection.mode == "all":
+            raise HTTPException(409, "包含缺失视频，请先核对实际文件，已取消整批删除")
+        titles[bv] = g["title"]
+        for name, stamp in g["files"].items():
+            if selection.mode in ("all", stamp[0]) or (
+                selection.mode == "extras" and stamp[0] != "video"
+            ):
+                files[name] = stamp
+    if not files:
+        raise HTTPException(400, "选中资源没有可清理的目标文件")
+    return files, titles
+
+
+@app.post("/cleanup/preview")
+async def preview_cleanup(req: Request, selection: Selection):
+    guard_cleanup(req)
+    files, titles = await asyncio.to_thread(cleanup_files, selection)
+    token = secrets.token_urlsafe(24)
+    if len(cleanup_plans) >= 12:
+        cleanup_plans.pop(next(iter(cleanup_plans)))
+    cleanup_plans[token] = (time.monotonic() + 180, selection, files, titles)
+    return dict(token=token, files=list(files), size=sum(x[1] for x in files.values()))
+
+
+class CleanupConfirm(BaseModel):
+    token: str
+    confirmed: Literal[True]
+
+
+@app.post("/cleanup/delete")
+async def delete_resources(req: Request, body: CleanupConfirm):
+    guard_cleanup(req)
+    plan = cleanup_plans.pop(body.token, None)
+    if not plan or plan[0] < time.monotonic():
+        raise HTTPException(409, "预览已失效，请重新预览")
+    _, selection, files, titles = plan
+    if await asyncio.to_thread(cleanup_files, selection) != (files, titles):
+        raise HTTPException(409, "文件已变化，请重新预览")
+    guard_cleanup(req)
+    staged = {}
+    removed = get("removed", {})
+    warnings = get("warnings", {})
+    try:
+        with closing(sqlite3.connect(data / "state.db")) as db, db:
+            db.execute("begin immediate")
+            for name, stamp in files.items():
+                path = Path(name)
+                st = path.lstat()
+                if (
+                    path.resolve() != path
+                    or (st.st_size, st.st_dev, st.st_ino, st.st_mtime_ns) != stamp[1:]
+                ):
+                    raise OSError("文件变化")
+                temp = path.with_name(".bilicron-clean-" + secrets.token_hex(16))
+                path.rename(temp)
+                staged[path] = temp
+            for bv, title in titles.items():
+                if selection.mode == "all":
+                    db.execute("delete from parts where bvid=?", (bv,))
+                    db.execute("delete from archives where bvid=?", (bv,))
+                    db.execute(
+                        "delete from kv where key in (?,?)",
+                        ("approved:" + bv, "pages:" + bv),
+                    )
+                    removed[bv] = title
+                    warnings.pop(bv, None)
+                else:
+                    for k in KINDS[1:]:
+                        if selection.mode in ("extras", k):
+                            db.execute(f"update parts set {k}=0 where bvid=?", (bv,))
+            for key, val in [("removed", removed), ("warnings", warnings)]:
+                db.execute(
+                    "insert or replace into kv values(?,?)", (key, json.dumps(val))
+                )
+    except (OSError, sqlite3.Error):
+        for path, temp in reversed(list(staged.items())):
+            if not path.exists() and not path.is_symlink():
+                temp.rename(path)
+        raise HTTPException(409, "文件发生变化或权限不足，已中止清理")
+    failures = []
+    for temp in staged.values():
+        try:
+            temp.unlink()
+        except OSError:
+            failures.append(str(temp))
+    log.info(
+        "资源清理 · %s · 删除 %d 个文件，残留 %d 个",
+        selection.mode,
+        len(files) - len(failures),
+        len(failures),
+    )
+    return dict(count=len(files) - len(failures), failed=failures)
+
+
+@app.post("/cleanup/sync")
+async def sync_files(req: Request):
+    guard_cleanup(req)
+    groups = await asyncio.to_thread(inventory)
+    guard_cleanup(req)
+    updates = [u for g in groups.values() if not g["unsafe"] for u in g["updates"]]
+    if updates and all(g["missing"] or g["unsafe"] for g in groups.values()):
+        raise HTTPException(409, "未检测到有效媒体，请先确认下载盘挂载正常")
+    with closing(sqlite3.connect(data / "state.db")) as db, db:
+        db.executemany(
+            "update parts set video=?,xml=?,ass=?,cover=? where bvid=? and cid=? and page=?",
+            updates,
+        )
+    return len(updates)
+
+
+@app.post("/cleanup/allow/{bv}")
+async def allow_again(req: Request, bv: str):
+    guard_cleanup(req)
+    removed = get("removed", {})
+    removed.pop(bv, None)
+    put("removed", removed)
