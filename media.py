@@ -1,0 +1,133 @@
+import re
+import secrets
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from bilibili_api.ass import _export_ass_from_xml
+from yt_dlp import YoutubeDL
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+
+def day(ts):
+    return datetime.fromtimestamp(ts, TZ).date().isoformat()
+
+
+def clean(s):
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f%]', "_", s).strip(" .")
+    return s.encode()[:155].decode(errors="ignore").rstrip(" .") or "未命名"
+
+
+def names(info, p):
+    stamp = day(info["pubdate"]).replace("-", "")
+    base = f"{stamp}_{clean(info['title'])}_{info['bvid']}"
+    multi = len(info["pages"]) > 1
+    stem = f"P{p['page']:02}_{clean(p['part'])}" if multi else base
+    return (
+        Path(clean(info["owner"]["name"])) / base,
+        stem,
+    )
+
+
+def convert(src, dst):
+    tmp = str(dst) + ".tmp"
+    _export_ass_from_xml(str(src), tmp, (1920, 1080), "Microsoft YaHei", 40, 0.85, 8, 5)
+    Path(tmp).replace(dst)
+
+
+def select(formats, codec):
+    def video(f):
+        return (
+            f.get("quality") or 0,
+            f.get("height") or 0,
+            f.get("fps") or 0,
+            str(f.get("vcodec"))
+            .lower()
+            .startswith(
+                {
+                    "HEVC": ("hev", "hvc", "h265"),
+                    "AV1": ("av01", "av1"),
+                    "AVC": ("avc", "h264"),
+                }[codec]
+            ),
+            f.get("tbr") or 0,
+        )
+
+    def audio(f):
+        a = str(f.get("acodec")).lower()
+        return (
+            int("flac" in a or "30251" in f["format_id"]),
+            int(a.startswith(("ec-3", "eac3")) or "30250" in f["format_id"]),
+            f.get("tbr") or 0,
+        )
+
+    vs = [f for f in formats if f.get("vcodec") != "none"]
+    aa = [f for f in formats if f.get("vcodec") == "none"]
+    if not vs:
+        raise ValueError("没有视频流")
+    v = max(vs, key=video)
+    if aa and v.get("acodec") == "none":
+        return [v, max(aa, key=audio)]
+    if v.get("acodec") == "none":
+        raise ValueError("没有音频流")
+    return [v]
+
+
+class Quiet:
+    def debug(self, *a, **kw):
+        pass
+
+    warning = error = debug
+
+
+def mux(files, out):
+    args = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
+    for f in files:
+        args += ["-i", str(f)]
+    args += [
+        "-map",
+        "0:v:0",
+        "-map",
+        f"{len(files) - 1}:a:0",
+        "-c",
+        "copy",
+        "-strict",
+        "-2",
+        str(out),
+    ]
+    subprocess.run(args, check=True, capture_output=True)
+
+
+def download(bv, page, dest, cookies, codec):
+    folder = dest.parent
+    prefix = ".bilicron-" + secrets.token_hex(10) + "-"
+    try:
+        opts = dict(
+            noplaylist=True,
+            quiet=True,
+            logger=Quiet(),
+            socket_timeout=40,
+            retries=3,
+            format=lambda ctx: iter(select(ctx["formats"], codec)),
+            fixup="never",
+            outtmpl=str(folder).replace("%", "%%")
+            + "/"
+            + prefix
+            + "%(format_id)s.%(ext)s",
+        )
+        with YoutubeDL(opts) as y:
+            if cookies.exists():
+                y.cookiejar.load(str(cookies))
+            info = y.extract_info(
+                f"https://www.bilibili.com/video/{bv}/?p={page}", download=True
+            )
+            files = [x["filepath"] for x in info["requested_downloads"]]
+        out = folder / (prefix + "final" + dest.suffix)
+        mux(files, out)
+        out.replace(dest)
+    finally:
+        for f in folder.glob(prefix + "*"):
+            if f.is_file():
+                f.unlink(missing_ok=True)

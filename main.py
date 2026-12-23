@@ -1,0 +1,861 @@
+import asyncio
+import base64
+import io
+import json
+import logging
+import os
+import random
+import re
+import secrets
+import shutil
+import sqlite3
+import tempfile
+import time
+from contextlib import asynccontextmanager, closing
+from datetime import date
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Literal
+from xml.etree import ElementTree
+
+import httpx
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from bilibili_api import Credential, hot, login_v2, rank, user, video
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response
+from PIL import Image
+from pydantic import BaseModel, Field
+
+from archive import BOARD_NAMES, flatten_singles, migrate_names, relocate, winners
+from media import TZ, clean, convert, day, download, names
+
+data = Path("data")
+logs = Path("logs")
+root = Path(os.getenv("DOWNLOAD_ROOT", "downloads")).resolve()
+cookies = data / "cookies.txt"
+log = logging.getLogger("bilicron")
+log.setLevel(logging.INFO)
+scheduler = AsyncIOScheduler(timezone=TZ)
+task = None
+qr_sessions = {}
+account_lock = asyncio.Lock()
+
+
+def sql(q, args=()):
+    with closing(sqlite3.connect(data / "state.db")) as db:
+        db.row_factory = sqlite3.Row
+        rows = [dict(r) for r in db.execute(q, args)]
+        db.commit()
+        return rows
+
+
+def get(k, default=None):
+    rows = sql("select value from kv where key=?", (k,))
+    return json.loads(rows[0]["value"]) if rows else default
+
+
+def put(k, v):
+    sql("insert or replace into kv values(?,?)", (k, json.dumps(v)))
+
+
+class Rules(BaseModel):
+    path: str = ""
+    after: date | None = None
+    limit: int | None = Field(None, ge=0)
+
+
+class Config(Rules):
+    path: str = "/downloads"
+    limit: int = 10
+    cron: str = "0 9 * * *"
+    codec: Literal["HEVC", "AV1", "AVC"] = "HEVC"
+    container: Literal["mp4", "mkv"] = "mkv"
+    ass: bool = True
+    cover: bool = True
+    sync: bool = False
+    layout: Literal["flat", "nested"] = "flat"
+
+
+class Sub(Rules):
+    uid: int = Field(gt=0, le=9223372036854775807)
+    enabled: bool = True
+    clear_date: bool = False
+
+
+class Boards(BaseModel):
+    popular: bool = False
+    weekly: bool = False
+    ranking: bool = False
+    week: int = Field(0, ge=0)
+    limit: int = Field(20, ge=1, le=50)
+
+
+def boards():
+    return Boards(**get("boards", {}))
+
+
+def migrate():
+    columns = {r["name"] for r in sql("pragma table_info(parts)")}
+    for col in ("downloaded", "refreshed"):
+        if col not in columns:
+            sql(f"alter table parts add column {col} real")
+    sql("create index if not exists media_cid on parts(cid)")
+    for row in sql("select rowid,path from parts where downloaded is null"):
+        path = Path(row["path"])
+        if path.resolve().is_relative_to(root) and exists(path):
+            sql(
+                "update parts set downloaded=?,video=1 where rowid=?",
+                (path.stat().st_mtime, row["rowid"]),
+            )
+
+
+def config():
+    return Config(**get("config", {}))
+
+
+def directory(s):
+    s = s.strip()
+    if s == "/downloads":
+        return root
+    dest = (root / s.removeprefix("/downloads/")).resolve()
+    if (
+        not dest.is_relative_to(root)
+        or ".." in Path(s).parts
+        or (s.startswith("/") and not s.startswith("/downloads/"))
+    ):
+        raise HTTPException(400, "目录必须位于 /downloads 下")
+    return dest
+
+
+def trigger(c):
+    try:
+        return CronTrigger.from_crontab(c.cron, timezone=TZ)
+    except Exception:
+        raise HTTPException(400, "Cron 表达式无效，请填写五段")
+
+
+@asynccontextmanager
+async def lifespan(app):
+    global scheduler, account_lock, task
+    task = None
+    scheduler = AsyncIOScheduler(timezone=TZ)
+    account_lock = asyncio.Lock()
+    qr_sessions.clear()
+    if (
+        not os.environ.get("ADMIN_PASSWORD")
+        or os.environ["ADMIN_PASSWORD"] == "请换成自己的随机长密码"
+    ):
+        raise RuntimeError("请设置 ADMIN_PASSWORD")
+    for p in (data, logs, root):
+        p.mkdir(exist_ok=True)
+    h = RotatingFileHandler(
+        logs / "app.log", maxBytes=2000000, backupCount=4, encoding="utf8"
+    )
+    h.setFormatter(
+        logging.Formatter("%(asctime)s  %(message)s", datefmt="%m-%d %H:%M:%S")
+    )
+    log.addHandler(h)
+    sql("create table if not exists kv(key text primary key,value text)")
+    sql(
+        "create table if not exists subs(uid integer primary key,name text default '',source text,rule text,active integer default 1)"
+    )
+    sql(
+        "create table if not exists parts(bvid text,cid integer,page integer,path text,video integer,xml integer,ass integer,cover integer,error text,primary key(bvid,cid,page))"
+    )
+    sql(
+        "update parts set error='上次下载中断' where error in ('处理中','任务中断或处理中')"
+    )
+    migrate()
+    archive_init()
+    if not get("compact_date"):
+        migrate_names(data / "state.db", root)
+        put("compact_date", True)
+    apply_layout(config().layout)
+    scheduler.add_job(start, trigger(config()), id="daily", misfire_grace_time=3600)
+    scheduler.start()
+    log.info("服务启动")
+    yield
+    scheduler.shutdown(wait=False)
+    if task and not task.done():
+        task.cancel()
+    log.removeHandler(h)
+    h.close()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def auth(req: Request, call):
+    expected = (
+        "Basic "
+        + base64.b64encode(("admin:" + os.environ["ADMIN_PASSWORD"]).encode()).decode()
+    )
+    if not secrets.compare_digest(
+        req.headers.get("authorization", "").encode(), expected.encode()
+    ):
+        return Response(
+            status_code=401, headers={"WWW-Authenticate": 'Basic realm="BiliCron"'}
+        )
+    if req.method != "GET" and req.headers.get("x-bilicron") != "1":
+        return Response(status_code=403)
+    res = await call(req)
+    res.headers.update(
+        {
+            "Cache-Control": "no-store",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+        }
+    )
+    return res
+
+
+@app.get("/")
+async def home():
+    return FileResponse("index.html")
+
+
+def parse(raw):
+    d = {}
+    for line in raw.lstrip("\ufeff").splitlines():
+        line = line.removeprefix("#HttpOnly_")
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) == 7:
+            if cols[0].lstrip(".") == "bilibili.com" or cols[0].endswith(
+                ".bilibili.com"
+            ):
+                d[cols[5]] = cols[6]
+        else:
+            for pair in line.removeprefix("Cookie:").split(";"):
+                k, _, v = pair.strip().partition("=")
+                if re.fullmatch(r"[\w.-]+", k) and v:
+                    d[k] = v
+    return {
+        k: v
+        for k, v in d.items()
+        if v and re.fullmatch(r"[\w.-]+", k) and not re.search(r"[\t\r\n]", v)
+    }
+
+
+def cred():
+    return (
+        Credential.from_cookies(parse(cookies.read_text("utf8")))
+        if cookies.exists()
+        else Credential()
+    )
+
+
+async def bind(d=None):
+    try:
+        if d is not None and not d.get("SESSDATA"):
+            raise ValueError()
+        c = Credential.from_cookies(d.copy()) if d else cred()
+        me = await user.get_self_info(c)
+        profile = dict(
+            name=me["name"],
+            face=me["face"].replace("http:", "https:"),
+            uid=me["mid"],
+            vip=bool(me.get("vip", {}).get("status", me.get("vipStatus"))),
+            valid=True,
+        )
+    except Exception:
+        if d is None:
+            put("profile", {**get("profile", {}), "valid": False})
+        raise HTTPException(400, "无法验证登录，请检查 Cookie 或网络")
+    if d:
+        tmp = cookies.with_suffix(".tmp")
+        tmp.write_text(
+            "# Netscape HTTP Cookie File\n"
+            + "".join(
+                f".bilibili.com\tTRUE\t/\tTRUE\t0\t{k}\t{v}\n"
+                for k, v in d.items()
+                if v and k != "sessdata"
+            ),
+            "utf8",
+        )
+        tmp.chmod(0o600)
+        tmp.replace(cookies)
+        qr_sessions.clear()
+        if get("profile", {}).get("uid") != profile["uid"]:
+            sql("delete from subs where source='follow'")
+    put("profile", profile)
+    return profile
+
+
+@app.post("/cookie")
+async def cookie(req: Request):
+    raw = (await req.body()).decode("utf8", errors="ignore")
+    async with account_lock:
+        return await bind(parse(raw))
+
+
+@app.post("/check")
+async def check():
+    async with account_lock:
+        return await bind()
+
+
+@app.post("/unbind")
+async def unbind():
+    async with account_lock:
+        if busy():
+            raise HTTPException(409, "请等当前任务结束后再解除绑定")
+        qr_sessions.clear()
+        cookies.unlink(missing_ok=True)
+        put("profile", {})
+        sql("delete from subs where source='follow'")
+
+
+@app.post("/qr")
+async def generate():
+    async with account_lock:
+        current = login_v2.QrCodeLogin()
+        try:
+            await current.generate_qrcode()
+            image = base64.b64encode(current.get_qrcode_picture().content).decode()
+        except Exception:
+            raise HTTPException(502, "二维码生成失败，请重试")
+        if len(qr_sessions) >= 8:
+            qr_sessions.pop(next(iter(qr_sessions)))
+        token = secrets.token_urlsafe(24)
+        qr_sessions[token] = (current, time.monotonic() + 180)
+        return {"token": token, "image": image}
+
+
+class Scan(BaseModel):
+    token: str
+
+
+@app.post("/poll")
+async def poll(scan: Scan):
+    async with account_lock:
+        current, expiry = qr_sessions.get(scan.token, (None, 0))
+        if not current or time.monotonic() >= expiry:
+            qr_sessions.pop(scan.token, None)
+            return "timeout"
+        try:
+            state = await current.check_state()
+        except Exception:
+            raise HTTPException(502, "查询扫码状态失败，请刷新二维码")
+        if state.value == "done":
+            qr_sessions.pop(scan.token, None)
+            await bind(current.get_credential().get_cookies())
+        elif state.value == "timeout":
+            qr_sessions.pop(scan.token, None)
+        return state.value
+
+
+def subscriptions():
+    return [
+        dict(**json.loads(r["rule"]), name=r["name"], source=r["source"])
+        for r in sql("select * from subs where active=1 order by source desc,name")
+    ]
+
+
+def busy():
+    return task is not None and not task.done()
+
+
+@app.get("/state")
+async def state():
+    nxt = scheduler.get_job("daily").next_run_time
+    with open(logs / "app.log", "rb") as f:
+        f.seek(max(0, os.fstat(f.fileno()).st_size - 24000))
+        lines = f.read().decode(errors="ignore").splitlines()[-100:]
+    return dict(
+        config=config(),
+        active_layout=get("active_layout"),
+        boards=boards(),
+        snapshots=get("snapshots", {}),
+        profile=get("profile", {}),
+        subs=subscriptions(),
+        running=busy(),
+        next=nxt.strftime("%m-%d %H:%M") if nxt else "-",
+        logs=lines,
+        parts=sql("select * from parts order by rowid desc limit 150"),
+        counts=sql(
+            "select count(*) total,count(case when error not in ('','处理中') then 1 end) errors,count(case when error='处理中' then 1 end) pending from parts"
+        )[0],
+    )
+
+
+@app.post("/boards")
+async def save_boards(b: Boards):
+    put("boards", b.model_dump())
+
+
+def apply_layout(layout):
+    try:
+        count = flatten_singles(data / "state.db", root, layout == "flat")
+        if count:
+            log.info("目录结构已切换 · 整理 %s 条单 P 记录", count)
+        put("active_layout", layout)
+    except (OSError, ValueError, sqlite3.Error) as e:
+        log.error("整理目录失败，检查重名文件与权限 %s", reason(e))
+        raise HTTPException(409, "整理目录失败，请检查重名文件与权限")
+
+
+@app.post("/config")
+async def save(c: Config):
+    directory(c.path)
+    cron = trigger(c)
+    if not busy() and c.layout != get("active_layout"):
+        apply_layout(c.layout)
+    scheduler.reschedule_job("daily", trigger=cron)
+    put("config", c.model_dump(mode="json"))
+
+
+@app.post("/sub")
+async def sub(s: Sub):
+    directory(s.path)
+    sql(
+        "insert into subs(uid,source,rule) values(?,'manual',?) on conflict(uid) do update set rule=excluded.rule,active=1",
+        (s.uid, s.model_dump_json()),
+    )
+
+
+@app.post("/delete/{uid}")
+async def delete(uid: int):
+    sql("delete from subs where uid=?", (uid,))
+
+
+async def pause():
+    await asyncio.sleep(random.uniform(3, 8))
+
+
+async def follows(c):
+    me = await user.get_self_info(c)
+    u = user.User(me["mid"], credential=c)
+    found = {}
+    pn = 1
+    while True:
+        await pause()
+        resp = await u.get_followings(pn=pn, ps=50)
+        items = resp.get("list") or []
+        before = len(found)
+        found.update({int(x["mid"]): x["uname"] for x in items})
+        if len(found) >= resp.get("total", float("inf")):
+            break
+        if before == len(found):
+            raise ValueError("关注列表不完整")
+        if len(items) < 50 and "total" not in resp:
+            break
+        pn += 1
+    with closing(sqlite3.connect(data / "state.db")) as db:
+        db.execute("update subs set active=0 where source='follow'")
+        for uid, name in found.items():
+            db.execute(
+                "insert into subs(uid,name,source,rule) values(?,?,'follow',?) on conflict(uid) do update set name=excluded.name,active=1",
+                (uid, name, Sub(uid=uid, enabled=False).model_dump_json()),
+            )
+        db.commit()
+    log.info("关注同步完成，共 %s 人", len(found))
+
+
+async def posts(u, after, limit):
+    seen = set()
+    pn = 1
+    while True:
+        await pause()
+        r = await u.get_videos(pn=pn, ps=30)
+        items = r["list"]["vlist"]
+        if not items:
+            break
+        old = len(seen)
+        for x in items:
+            if x["bvid"] in seen:
+                continue
+            seen.add(x["bvid"])
+            if not after or day(x["created"]) > str(after):
+                yield x
+            if limit and len(seen) >= limit:
+                return
+        if (
+            len(seen) == old
+            or len(items) < 30
+            or (after and day(items[-1]["created"]) <= str(after))
+        ):
+            break
+        pn += 1
+
+
+async def cover(url, dst):
+    async with httpx.AsyncClient(timeout=30) as client:
+        res = await client.get(url.replace("http:", "https:"))
+        res.raise_for_status()
+    tmp = Path(str(dst) + ".tmp")
+    with Image.open(io.BytesIO(res.content)) as im:
+        im.convert("RGB").save(tmp, "JPEG", quality=95)
+    tmp.replace(dst)
+
+
+def reason(e):
+    msg = str(e)
+    code = getattr(e, "code", None)
+    if "412" in msg or code in (-352, -412):
+        return "风控 412 / -352"
+    if isinstance(e, OSError):
+        return f"文件系统错误 {e.errno}"
+    return type(e).__name__ + (f" ({code})" if code else "")
+
+
+def exists(p):
+    return p.is_file() and p.stat().st_size > 0
+
+
+async def part(v, info, p, target, cfg, archive=None):
+    bv, cid, n = info["bvid"], p["cid"], p["page"]
+    folder, stem = names(info, p)
+    folder = archive or target / folder
+    if len(info["pages"]) == 1 and cfg.layout == "flat":
+        stem = folder.name
+        folder = folder.parent
+    movie = folder / (stem + "." + cfg.container)
+    errors = []
+    key = (bv, cid, n)
+    prev = sql("select * from parts where cid=? order by video desc", (cid,))
+    # Preserve a previous cut when an uploader replaces the video under the same title.
+    if sql("select 1 from parts where path=? and cid<>?", (str(movie), cid)):
+        movie = movie.with_name(movie.stem + f"_cid{cid}" + movie.suffix)
+    if prev:
+        old = Path(prev[0]["path"])
+        if old.resolve().is_relative_to(root) and exists(old):
+            movie = old
+            folder = old.parent
+            key = tuple(prev[0][k] for k in ("bvid", "cid", "page"))
+    xml, ass = movie.with_suffix(".xml"), movie.with_suffix(".ass")
+    jpg = movie.with_suffix(".jpg")
+    paths = [movie, xml, ass, jpg]
+    if not all(f.resolve().is_relative_to(root) for f in paths):
+        raise ValueError("非法路径")
+
+    downloaded = (
+        (prev[0]["downloaded"] if prev and prev[0]["path"] == str(movie) else None)
+        if exists(movie)
+        else None
+    )
+    refreshed = prev[0]["refreshed"] if prev and downloaded else None
+
+    def record(err):
+        nonlocal downloaded
+        if exists(movie) and not downloaded:
+            downloaded = movie.stat().st_mtime
+        sql(
+            "insert or replace into parts(bvid,cid,page,path,video,xml,ass,cover,error,downloaded,refreshed) values(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                *key,
+                str(movie),
+                *[int(exists(f)) for f in paths],
+                err,
+                downloaded,
+                refreshed,
+            ),
+        )
+
+    if (
+        prev
+        and prev[0]["path"] == str(movie)
+        and not prev[0]["error"]
+        and all(
+            exists(f) for f, on in zip(paths, [True, True, cfg.ass, cfg.cover]) if on
+        )
+    ):
+        return
+    log.info("%s P%02d · %s", bv, n, stem)
+    stage = "建目录"
+    stop = False
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        record("处理中")
+        for stage, f, on in zip(
+            ["视频", "XML", "ASS", "封面"], paths, [True, True, cfg.ass, cfg.cover]
+        ):
+            if not on or exists(f):
+                continue
+            try:
+                existing = None
+                if f == jpg and len(info["pages"]) > 1:
+                    existing = next(
+                        (
+                            x
+                            for x in folder.glob("P*.jpg")
+                            if not x.is_symlink() and exists(x)
+                        ),
+                        None,
+                    )
+                if f != ass and not existing:
+                    await pause()
+                if f == movie:
+                    await asyncio.to_thread(download, bv, n, movie, cookies, cfg.codec)
+                    record("处理中")
+                elif f == xml:
+                    await fetch_xml(v, cid, xml, False)
+                elif f == ass:
+                    if exists(xml):
+                        await asyncio.to_thread(convert, xml, ass)
+                else:
+                    if existing:
+                        tmp = jpg.with_suffix(".jpg.tmp")
+                        shutil.copyfile(existing, tmp)
+                        tmp.replace(jpg)
+                    else:
+                        await cover(info["pic"], jpg)
+                if not exists(f):
+                    raise ValueError("空文件")
+            except Exception as e:
+                errors.append(stage + " " + reason(e))
+                if "风控" in errors[-1]:
+                    stop = True
+                    break
+    except Exception as e:
+        errors.append(stage + " " + reason(e))
+    record(" / ".join(errors))
+    log.info("%s P%02d · %s", bv, n, " / ".join(errors) or "已完成")
+    if stop:
+        raise RuntimeError("412")
+
+
+async def fetch_xml(v, cid, xml, make_ass):
+    raw = await v.get_danmaku_xml(cid=cid)
+    tree = ElementTree.fromstring(raw)
+    if tree.tag != "i" or tree.findtext("chatid", str(cid)) != str(cid):
+        raise ValueError("XML 或 CID 不匹配")
+    # Prepare both sidecars before replacing either of the existing files.
+    with tempfile.NamedTemporaryFile(
+        dir=xml.parent, suffix=".xml", delete=False
+    ) as temp:
+        src = Path(temp.name)
+    sub = src.with_suffix(".ass")
+    try:
+        src.write_bytes(raw.encode())
+        if make_ass:
+            await asyncio.to_thread(convert, src, sub)
+            if not exists(sub):
+                raise ValueError("ASS")
+        src.replace(xml)
+        if make_ass:
+            sub.replace(xml.with_suffix(".ass"))
+    finally:
+        for f in (src, sub, Path(str(sub) + ".tmp")):
+            f.unlink(missing_ok=True)
+
+
+WINDOW = 7 * 86400
+
+
+async def refresh_recent(c, cfg):
+    now = time.time()
+    rows = sql(
+        "select rowid,* from parts where video=1 and downloaded>? and downloaded<=? order by downloaded",
+        (now - WINDOW, now),
+    )
+    count = 0
+    for r in rows:
+        path = Path(r["path"])
+        if not path.resolve().is_relative_to(root) or not exists(path):
+            continue
+        try:
+            await pause()
+            if time.time() - r["downloaded"] >= WINDOW:
+                continue
+            v = video.Video(bvid=r["bvid"], credential=c)
+            await fetch_xml(v, r["cid"], path.with_suffix(".xml"), cfg.ass)
+            sql(
+                "update parts set xml=1,ass=?,refreshed=? where rowid=?",
+                (int(exists(path.with_suffix(".ass"))), time.time(), r["rowid"]),
+            )
+            count += 1
+        except Exception as e:
+            log.error("弹幕刷新失败 %s P%s · %s", r["bvid"], r["page"], reason(e))
+            if "风控" in reason(e):
+                raise
+    log.info("7 天内弹幕更新完成，共 %d 个分 P", count)
+    return count
+
+
+async def get_board(key, b):
+    if key == "popular":
+        res = await hot.get_hot_videos(pn=1, ps=b.limit)
+    elif key == "weekly":
+        week = b.week
+        if not week:
+            week = (await hot.get_weekly_hot_videos_list())["list"][0]["number"]
+            await pause()
+        res = await hot.get_weekly_hot_videos(week)
+        log.info("每周必看 · 第 %s 期", week)
+    else:
+        res = await rank.get_rank()
+    return res["list"][: b.limit]
+
+
+def archive_init():
+    sql(
+        "create table if not exists archives(bvid text primary key,source text,folder text)"
+    )
+    # Databases predating source tracking used creator folders for all downloads.
+    if get("layout_v2"):
+        return
+    picks = winners(get("snapshots", {}))
+    for row in sql("select bvid,path from parts group by bvid"):
+        bv = row["bvid"]
+        source = picks.get(bv, "sub")
+        parent = (
+            directory(config().path) / BOARD_NAMES[source]
+            if source != "sub"
+            else Path(row["path"]).parent.parent
+        )
+        relocate(data / "state.db", root, bv, source, parent)
+    put("layout_v2", True)
+
+
+async def collect_boards(b):
+    snapshots = {}
+    for key, label in BOARD_NAMES.items():
+        if not getattr(b, key):
+            continue
+        try:
+            await pause()
+            rows = await get_board(key, b)
+            snapshots[key] = [
+                dict(bvid=x["bvid"], title=x["title"], uid=x["owner"]["mid"])
+                for x in rows
+            ]
+            log.info("%s · 取前 %d 条", label, len(rows))
+        except Exception as e:
+            log.error("%s 读取失败 %s", label, reason(e))
+            if "风控" in reason(e):
+                raise
+    put("snapshots", snapshots)
+    return snapshots
+
+
+async def process(bv, target, c, cfg, seen, uid=None, source="sub"):
+    if bv in seen:
+        return
+    seen.add(bv)
+    try:
+        await pause()
+        v = video.Video(bvid=bv, credential=c)
+        info = await v.get_info()
+        if not info["pages"]:
+            raise ValueError("缺少分 P")
+        rel = names(info, info["pages"][0])[0]
+        parent = target / (BOARD_NAMES[source] if source != "sub" else rel.parent)
+        if uid:
+            # Keep existing co-author folders, avoid spawning new ones for collaborations.
+            current = sql("select name from subs where uid=?", (uid,))
+            original = (
+                clean(current[0]["name"]) if current and current[0]["name"] else ""
+            )
+            if original and not parent.exists() and (target / original).is_dir():
+                parent = target / original
+            if not original or info["owner"].get("mid") == uid:
+                sql("update subs set name=? where uid=?", (parent.name, uid))
+        archive = await asyncio.to_thread(
+            relocate, data / "state.db", root, bv, source, parent
+        )
+        if archive is None:
+            archive = parent / rel.name
+            if not archive.resolve().is_relative_to(root):
+                raise ValueError("非法归档路径")
+            sql("insert into archives values(?,?,?)", (bv, source, str(archive)))
+        for p in info["pages"]:
+            await part(v, info, p, target, cfg, archive)
+    except Exception as e:
+        log.error("%s 处理失败 %s", bv, reason(e))
+        if "风控" in reason(e):
+            raise
+
+
+async def run(sync_only, resume=False):
+    cfg = config()
+    c = cred()
+    log.info("开始%s", "同步关注" if sync_only else "检查订阅")
+    try:
+        if cfg.sync or sync_only:
+            try:
+                await follows(c)
+            except Exception as e:
+                log.error("同步失败 %s", reason(e))
+                if "风控" in reason(e):
+                    return
+        if sync_only:
+            return
+        sources = [s for s in subscriptions() if s["enabled"]]
+        snapshots = get("snapshots", {}) if resume else await collect_boards(boards())
+        if not resume:
+            await refresh_recent(c, cfg)
+        seen = set()
+        completed = {}
+        if resume:
+            # Only skip intact single-page files from this interrupted batch.
+            for r in sql(
+                "select p.path,p.bvid,a.source,a.folder from parts p join archives a on a.bvid=p.bvid where p.error=''"
+            ):
+                f = Path(r["path"])
+                if f.stem != Path(r["folder"]).name or not all(
+                    exists(x)
+                    for x in (
+                        f,
+                        f.with_suffix(".xml"),
+                        f.with_suffix(".ass"),
+                        f.with_suffix(".jpg"),
+                    )
+                ):
+                    continue
+                completed[r["bvid"]] = r["source"]
+        for s in sources:
+            uid = s["uid"]
+            log.info("检查 UID %s", uid)
+            try:
+                u = user.User(uid, credential=c)
+                after = None if s["clear_date"] else s["after"] or cfg.after
+                limit = cfg.limit if s["limit"] is None else s["limit"]
+                target = directory(s["path"] or cfg.path)
+                async for x in posts(u, after, limit):
+                    if completed.get(x["bvid"]) == "sub":
+                        seen.add(x["bvid"])
+                        continue
+                    await process(x["bvid"], target, c, cfg, seen, uid)
+            except Exception as e:
+                log.error("UID %s 检查失败 %s", uid, reason(e))
+                if "风控" in reason(e):
+                    return
+        picks = winners(snapshots)
+        log.info(
+            "榜单共 %d 个席位，去重后还需检查 %d 个 BV",
+            sum(map(len, snapshots.values())),
+            len(set(picks) - seen),
+        )
+        for bv, source in picks.items():
+            if completed.get(bv) == source:
+                seen.add(bv)
+                continue
+            await process(bv, directory(cfg.path), c, cfg, seen, source=source)
+        log.info("本次共检查 %d 个不同 BV", len(seen))
+    except Exception as e:
+        log.error("任务提前结束 %s", reason(e))
+    finally:
+        log.info("本次任务结束")
+        if get("active_layout") != config().layout:
+            try:
+                apply_layout(config().layout)
+            except HTTPException:
+                pass
+
+
+async def start(sync_only=False, resume=False):
+    global task
+    if busy():
+        return False
+    task = asyncio.create_task(run(sync_only, resume))
+    return True
+
+
+@app.post("/run")
+async def launch(sync: bool = False, resume: bool = False):
+    if not await start(sync, resume):
+        raise HTTPException(409, "已有任务进行中")

@@ -1,0 +1,861 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>BiliCron · 下载管理</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #0c1018;
+      color: #eef2fc;
+      font:
+        14px/1.6 system-ui,
+        "Microsoft YaHei",
+        sans-serif;
+      --edge: #283142;
+      --light: #98a6bf;
+      --accent: #61dfcf;
+      color-scheme: dark;
+    }
+    header {
+      background: #111721;
+      border-bottom: 1px solid var(--edge);
+    }
+    main,
+    .bar {
+      width: min(1110px, 94%);
+      margin: auto;
+    }
+    .bar,
+    .row,
+    nav,
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .bar {
+      min-height: 70px;
+      justify-content: space-between;
+      padding: 12px 0;
+    }
+    b.brand {
+      font-size: 21px;
+      letter-spacing: -0.6px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand svg {
+      width: 35px;
+    }
+    button,
+    input,
+    select,
+    textarea {
+      font: inherit;
+      border: 1px solid #313c51;
+      background: #101622;
+      color: inherit;
+      border-radius: 8px;
+      padding: 8px 13px;
+      max-width: 100%;
+    }
+    button {
+      cursor: pointer;
+      white-space: nowrap;
+      background: #1e2839;
+      font-weight: 550;
+    }
+    button:hover {
+      border-color: var(--accent);
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+    .primary {
+      background: var(--accent);
+      color: #062923;
+      border-color: transparent;
+    }
+    input:focus,
+    textarea:focus,
+    select:focus {
+      outline: 1px solid var(--accent);
+    }
+    input[type="checkbox"] {
+      accent-color: var(--accent);
+      width: 17px;
+      height: 17px;
+      vertical-align: middle;
+      margin: 0 6px 0 0;
+    }
+    h1,
+    h2,
+    p {
+      margin: 0;
+    }
+    h1 {
+      font-size: 24px;
+    }
+    h2 {
+      font-size: 17px;
+    }
+    small,
+    .muted,
+    label {
+      color: var(--light);
+      font-size: 13px;
+    }
+    .stats,
+    .grid {
+      display: grid;
+      gap: 14px;
+      grid-template-columns: repeat(4, 1fr);
+    }
+    .stats {
+      margin: 22px 0;
+    }
+    .stats div,
+    article,
+    dialog {
+      background: #141b28;
+      border: 1px solid var(--edge);
+      border-radius: 13px;
+      padding: 20px;
+    }
+    .stats div {
+      padding: 15px 20px;
+    }
+    .stats strong {
+      display: block;
+      font-size: 22px;
+      margin-top: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+    .green {
+      color: var(--accent);
+    }
+    .pink {
+      color: #ff92ad;
+    }
+    nav {
+      border-bottom: 1px solid var(--edge);
+      gap: 22px;
+      margin-bottom: 20px;
+    }
+    nav button {
+      border: 0;
+      border-radius: 0;
+      background: none;
+      padding: 10px 2px;
+      color: var(--light);
+      border-bottom: 2px solid transparent;
+    }
+    nav .on {
+      color: var(--accent);
+      border-color: currentColor;
+    }
+    .row {
+      justify-content: space-between;
+    }
+    .grid {
+      grid-template-columns: 1fr 1fr;
+      margin: 18px 0;
+    }
+    .grid input:not([type="checkbox"]),
+    select,
+    textarea {
+      display: block;
+      width: 100%;
+      margin-top: 6px;
+      color: white;
+    }
+    .wide {
+      grid-column: 1/-1;
+    }
+    article {
+      margin-bottom: 16px;
+    }
+    .scroll {
+      overflow: auto;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      text-align: left;
+      white-space: nowrap;
+      margin-top: 16px;
+    }
+    td,
+    th {
+      padding: 12px 9px;
+      border-top: 1px solid var(--edge);
+    }
+    th {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--light);
+    }
+    td button {
+      font-size: 12px;
+      padding: 5px 10px;
+    }
+    td:last-child {
+      text-align: right;
+    }
+    .empty {
+      text-align: center;
+      padding: 45px 0;
+      color: var(--light);
+    }
+    dialog {
+      width: min(500px, 95%);
+      color: inherit;
+    }
+    dialog::backdrop {
+      background: #030812bb;
+    }
+    pre {
+      color: #afc4de;
+      background: #0d131e;
+      padding: 14px;
+      border-radius: 9px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      max-height: 420px;
+      overflow: auto;
+      margin-bottom: 0;
+      font:
+        13px/1.9 Consolas,
+        monospace;
+    }
+    #toast {
+      position: fixed;
+      z-index: 10;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #e0f6f3;
+      color: #122933;
+      padding: 11px 20px;
+      border-radius: 9px;
+    }
+    #face {
+      border-radius: 50%;
+      width: 28px;
+    }
+    #code {
+      width: 190px;
+      border-radius: 10px;
+      display: block;
+      margin: 15px auto;
+    }
+    #code:not([src]),
+    [hidden] {
+      display: none !important;
+    }
+    footer {
+      color: #75849c;
+      font-size: 12px;
+      margin: 20px 0 40px;
+    }
+    .tag {
+      font-size: 12px;
+      padding: 3px 7px;
+      background: #223345;
+      border-radius: 6px;
+      color: #97d4fc;
+    }
+    #authBox {
+      max-width: 620px;
+    }
+    #account {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    #search {
+      width: 165px;
+    }
+    @media (max-width: 700px) {
+      .stats {
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .stats div,
+      article {
+        padding: 13px;
+      }
+      .stats strong {
+        font-size: 18px;
+      }
+      .grid {
+        grid-template-columns: 1fr;
+      }
+      nav {
+        gap: 16px;
+      }
+      .bar {
+        gap: 6px;
+      }
+      button {
+        padding: 8px 10px;
+      }
+      .actions {
+        gap: 7px;
+      }
+      #search {
+        width: 100%;
+      }
+      #account {
+        max-width: 48%;
+        overflow: hidden;
+      }
+    }
+  </style>
+  <header>
+    <div class="bar">
+      <b class="brand"
+        ><svg
+          viewBox="0 0 40 40"
+          fill="none"
+          stroke="#61dfcf"
+          stroke-width="3"
+          stroke-linecap="round"
+        >
+          <path d="M12 4l6 6m10-6-6 6" />
+          <rect x="3" y="10" width="34" height="26" rx="7" />
+          <path d="M20 16v13m-6-6 6 6 6-6" /></svg
+        >BiliCron</b
+      >
+      <button id="account" onclick="tab(3)">
+        <img hidden id="face" /><span id="nick">账号登录</span>
+      </button>
+    </div>
+  </header>
+  <main>
+    <div class="stats">
+      <div>
+        <small>任务状态</small><strong class="green" id="status">连接中</strong>
+      </div>
+      <div><small>下次运行 · 上海时间</small><strong id="next">—</strong></div>
+      <div><small>启用 UP 主 / 全部</small><strong id="enabled">—</strong></div>
+      <div>
+        <small>已完成 / 待重试分 P</small><strong id="counts">—</strong>
+      </div>
+    </div>
+    <nav>
+      <button class="on">订阅管理</button><button>下载记录</button
+      ><button>下载设置</button><button>账号绑定</button>
+    </nav>
+    <section>
+      <article>
+        <form id="boards">
+          <div class="row">
+            <h2>榜单订阅</h2>
+            <button>保存榜单</button>
+          </div>
+          <div class="actions" style="margin: 14px 0">
+            <label><input type="checkbox" name="popular" />综合热门</label>
+            <label><input type="checkbox" name="weekly" />每周必看</label>
+            <label><input type="checkbox" name="ranking" />全站排行榜</label>
+            <label
+              >周榜期号
+              <input
+                type="number"
+                name="week"
+                min="0"
+                required
+                style="width: 92px"
+              />　0 跟随最新</label
+            >
+            <label
+              >每榜前
+              <input
+                type="number"
+                name="limit"
+                min="1"
+                max="50"
+                required
+                style="width: 75px"
+              />
+              条</label
+            >
+          </div>
+          <small
+            >按原始名次选取，去重优先级为 UP 主订阅 ＞ 全站排行榜 ＞ 每周必看 ＞
+            综合热门。榜单按榜名归档。下载后 7
+            天内，每次运行自动更新外挂弹幕。</small
+          >
+        </form>
+        <details style="margin-top: 12px">
+          <summary id="boardSummary" class="green" style="cursor: pointer">
+            最近一次榜单
+          </summary>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>来源</th>
+                  <th>名次</th>
+                  <th>视频标题</th>
+                  <th>BV 号</th>
+                </tr>
+              </thead>
+              <tbody id="picks"></tbody>
+            </table>
+          </div>
+        </details>
+      </article>
+      <article>
+        <div class="row">
+          <h2>UP 主订阅</h2>
+          <div class="actions">
+            <input id="search" placeholder="搜索昵称或 UID" /><button id="sync">
+              同步关注</button
+            ><button onclick="edit()">＋ 添加 UP 主</button
+            ><button id="run" class="primary">▷ 立即运行</button>
+          </div>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>启用</th>
+                <th>UP 主 / UID</th>
+                <th>来源</th>
+                <th>发布日期</th>
+                <th>最近条数</th>
+                <th>保存目录</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="subs"></tbody>
+          </table>
+        </div>
+        <div id="empty" class="empty">
+          添加 UP 主 UID，或绑定账号后同步关注列表
+        </div>
+      </article>
+    </section>
+    <section hidden>
+      <article>
+        <h2>最近 150 条分 P 记录</h2>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>视频 / 分 P</th>
+                <th>文件</th>
+                <th>状态</th>
+                <th>下载时间</th>
+                <th>弹幕最近刷新</th>
+                <th>文件路径</th>
+              </tr>
+            </thead>
+            <tbody id="parts"></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+    <section hidden>
+      <article>
+        <h2>全局下载设置</h2>
+        <form id="cfg">
+          <div class="grid">
+            <label>下载目录<input name="path" required /></label
+            ><label>五段 Cron · 周一为 0<input name="cron" required /></label>
+            <label
+              >仅下载此日期之后的投稿<input name="after" type="date" /></label
+            ><label
+              >最近 N 条 · 0 表示不限<input
+                name="limit"
+                type="number"
+                min="0"
+                required
+            /></label>
+            <label
+              >同画质优先编码<select name="codec">
+                <option>HEVC</option>
+                <option>AV1</option>
+                <option>AVC</option>
+              </select></label
+            >
+            <label
+              >无损混流容器<select name="container">
+                <option>mkv</option>
+                <option>mp4</option>
+              </select></label
+            >
+            <label class="wide"
+              >目录结构<select name="layout">
+                <option value="flat">单 P 平铺，多 P 独立目录（默认）</option>
+                <option value="nested">每条视频独立目录</option>
+              </select>
+              <small
+                >保存后同步整理已有文件。任务运行中更改，将在本轮结束后整理。</small
+              >
+              <span class="green" id="layoutState"></span
+            ></label>
+            <label><input name="ass" type="checkbox" />生成外挂 ASS 弹幕</label
+            ><label><input name="cover" type="checkbox" />保存视频封面</label>
+            <label
+              ><input name="sync" type="checkbox" />运行前自动同步关注 ·
+              新关注默认停用</label
+            ><small>始终保存原生 XML 弹幕，日期与条数取交集</small>
+          </div>
+          <button class="primary">保存设置</button>
+        </form>
+      </article>
+    </section>
+    <section hidden>
+      <article id="authBox">
+        <div class="row">
+          <h2 id="profile">尚未登录</h2>
+          <div class="actions">
+            <button id="check">检测 Cookie</button
+            ><button id="unbind" hidden>解除绑定</button>
+          </div>
+        </div>
+        <p style="margin: 18px 0">
+          <button id="qr" class="primary">生成登录二维码</button>
+          <span id="hint" class="muted"></span>
+        </p>
+        <img id="code" />
+        <label
+          >粘贴 Cookie 或选择 Netscape cookies.txt<textarea
+            rows="4"
+            id="raw"
+            autocomplete="off"
+            placeholder="SESSDATA=…; bili_jct=…"
+          ></textarea></label
+        ><br />
+        <div class="actions">
+          <input type="file" id="file" accept=".txt" /><button id="bind">
+            验证并绑定
+          </button>
+        </div>
+      </article>
+    </section>
+    <article>
+      <div class="row">
+        <h2>运行日志</h2>
+        <small>每 5 秒刷新 · 最新在上</small>
+      </div>
+      <pre id="log"></pre>
+    </article>
+    <footer>BiliCron　/　Asia/Shanghai　·　任务间隔 3–8 秒</footer>
+  </main>
+  <dialog id="dlg">
+    <form id="sub">
+      <div class="row">
+        <h2>订阅规则</h2>
+        <button type="button" onclick="$('dlg').close()">关闭</button>
+      </div>
+      <div class="grid">
+        <label
+          >UP 主 UID<input required name="uid" type="number" min="1" /></label
+        ><label><input type="checkbox" name="enabled" checked />启用订阅</label>
+        <label class="wide"
+          >下载目录<input
+            name="path"
+            placeholder="留空继承全局，或填写 /downloads/子目录"
+        /></label>
+        <label>仅下载此日期之后<input name="after" type="date" /></label
+        ><label
+          >最近 N 条<input
+            name="limit"
+            type="number"
+            min="0"
+            placeholder="留空继承，0 不限"
+        /></label>
+        <label class="wide"
+          ><input type="checkbox" name="clear_date" />忽略日期限制</label
+        >
+      </div>
+      <div class="row">
+        <button type="button" id="remove" class="pink">删除订阅</button
+        ><button class="primary">保存订阅</button>
+      </div>
+      <small id="problem" class="pink"></small>
+    </form>
+  </dialog>
+  <div id="toast" hidden></div>
+  <script>
+    const $ = (id) => document.getElementById(id),
+      all = (s) => [...document.querySelectorAll(s)];
+    let state,
+      timer,
+      poll,
+      first = true;
+    function tab(n) {
+      all("section").forEach((v, i) => (v.hidden = i !== n));
+      all("nav button").forEach((v, i) => v.classList.toggle("on", i === n));
+    }
+    all("nav button").forEach((v, i) => (v.onclick = () => tab(i)));
+    function notify(s) {
+      $("toast").hidden = false;
+      $("toast").textContent = s;
+      clearTimeout(timer);
+      timer = setTimeout(() => ($("toast").hidden = true), 3800);
+    }
+    async function api(url, data) {
+      const r = await fetch(
+        "/" + url,
+        data === undefined
+          ? {}
+          : {
+              method: "POST",
+              headers: {
+                "X-BiliCron": "1",
+                "Content-Type": "application/json",
+              },
+              body: typeof data === "string" ? data : JSON.stringify(data),
+            },
+      );
+      if (!r.ok) {
+        let m = (await r.json().catch(() => ({}))).detail;
+        throw Error(
+          typeof m === "string" ? m : "请求失败，请检查输入或登录状态",
+        );
+      }
+      return r.json();
+    }
+    window.onunhandledrejection = (e) => notify(e.reason.message);
+    function fill(form, obj) {
+      for (let el of form.elements)
+        if (el.name) {
+          if (el.type === "checkbox") el.checked = !!obj[el.name];
+          else el.value = obj[el.name] ?? "";
+        }
+    }
+    function read(form) {
+      let obj = {};
+      for (let el of form.elements)
+        if (el.name)
+          obj[el.name] =
+            el.type === "checkbox"
+              ? el.checked
+              : el.value || (["after", "limit"].includes(el.name) ? null : "");
+      return obj;
+    }
+    function row(id, items) {
+      let tr = $(id).insertRow();
+      for (let x of items) {
+        let td = tr.insertCell();
+        if (x instanceof Node) td.append(x);
+        else td.textContent = x;
+      }
+    }
+    function render() {
+      $("subs").replaceChildren();
+      for (let s of state.subs) {
+        if (
+          !(s.name + s.uid)
+            .toLowerCase()
+            .includes($("search").value.toLowerCase())
+        )
+          continue;
+        let cb = document.createElement("input"),
+          btn = document.createElement("button");
+        cb.type = "checkbox";
+        cb.checked = s.enabled;
+        cb.onchange = async () => {
+          try {
+            await api("sub", { ...s, enabled: cb.checked });
+          } finally {
+            await refresh();
+          }
+        };
+        btn.textContent = "编辑";
+        btn.onclick = () => edit(s);
+        row("subs", [
+          cb,
+          (s.name || "待获取") + " · " + s.uid,
+          s.source === "manual" ? "手动" : "关注",
+          s.clear_date ? "不限" : s.after || state.config.after || "不限",
+          (s.limit ?? state.config.limit) || "不限",
+          s.path || state.config.path,
+          btn,
+        ]);
+      }
+      $("empty").hidden = !!$("subs").children.length;
+    }
+    $("search").oninput = render;
+    async function refresh() {
+      state = await api("state");
+      let p = state.profile,
+        c = state.counts;
+      if (first) {
+        fill($("cfg"), state.config);
+        fill($("boards"), state.boards);
+        first = false;
+      }
+      $("status").textContent = state.running ? "● 运行中" : "● 空闲";
+      $("next").textContent = state.next;
+      $("layoutState").textContent =
+        state.active_layout !== state.config.layout ? " 待整理" : "";
+      $("enabled").textContent =
+        state.subs.filter((s) => s.enabled).length + " / " + state.subs.length;
+      $("counts").textContent =
+        c.total - c.errors - c.pending + " / " + c.errors;
+      $("run").disabled = $("sync").disabled = state.running;
+      $("nick").textContent = p.valid
+        ? p.name + (p.vip ? " · 大会员" : "")
+        : "账号登录";
+      $("profile").textContent = p.valid
+        ? p.name + " · " + (p.vip ? "大会员" : "普通会员")
+        : p.valid === false
+          ? "验证失败，请重新检测"
+          : "尚未登录";
+      $("unbind").hidden = !p.uid;
+      $("face").hidden = !p.valid;
+      if (p.valid && $("face").src !== p.face) $("face").src = p.face;
+      $("log").textContent = state.logs.reverse().join("\n");
+      render();
+      const labels = {
+        popular: "综合热门",
+        weekly: "每周必看",
+        ranking: "全站排行榜",
+      };
+      const picks = Object.values(state.snapshots).flat();
+      $("boardSummary").textContent =
+        "最近一次榜单 · " +
+        picks.length +
+        " 个席位 / " +
+        new Set(picks.map((x) => x.bvid)).size +
+        " 条不同视频";
+      $("picks").replaceChildren();
+      for (let [key, items] of Object.entries(state.snapshots))
+        items.forEach((x, i) =>
+          row("picks", [labels[key], i + 1, x.title, x.bvid]),
+        );
+      const stamp = (t) =>
+        t
+          ? new Date(t * 1000).toLocaleString("zh-CN", {
+              timeZone: "Asia/Shanghai",
+            })
+          : "—";
+      $("parts").replaceChildren();
+      for (let p of state.parts)
+        row("parts", [
+          p.bvid + " P" + p.page + " · CID " + p.cid,
+          ["video", "xml", "ass", "cover"].filter((k) => p[k]).join(" / "),
+          p.error || "完成",
+          stamp(p.downloaded),
+          stamp(p.refreshed),
+          p.path,
+        ]);
+    }
+    function edit(s) {
+      $("problem").textContent = "";
+      fill($("sub"), s || { enabled: true });
+      $("sub").elements.uid.readOnly = !!s;
+      $("remove").hidden = !s || s.source === "follow";
+      $("remove").onclick = async () => {
+        if (confirm("删除订阅？已下载文件会保留。")) {
+          await api("delete/" + s.uid, {});
+          $("dlg").close();
+          refresh();
+        }
+      };
+      $("dlg").showModal();
+    }
+    $("sub").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api("sub", read(e.target));
+        $("dlg").close();
+        refresh();
+      } catch (err) {
+        $("problem").textContent = err.message;
+      }
+    };
+    $("boards").onsubmit = async (e) => {
+      e.preventDefault();
+      await api("boards", read(e.target));
+      notify("榜单设置已保存，下次运行生效");
+      refresh();
+    };
+    $("cfg").onsubmit = async (e) => {
+      e.preventDefault();
+      await api("config", read(e.target));
+      notify("设置已保存");
+      refresh();
+    };
+    for (let id of ["run", "sync", "check"])
+      $(id).onclick = async () => {
+        try {
+          await api(id === "check" ? id : "run?sync=" + (id === "sync"), {});
+          notify(id === "check" ? "账号有效" : "任务已启动");
+        } finally {
+          refresh();
+        }
+      };
+    $("bind").onclick = async () => {
+      let f = $("file").files[0];
+      await api("cookie", f ? await f.text() : $("raw").value);
+      $("raw").value = $("file").value = "";
+      resetQr();
+      notify("已绑定");
+      refresh();
+    };
+    function resetQr() {
+      clearTimeout(poll);
+      $("code").removeAttribute("src");
+      $("hint").textContent = "";
+    }
+    $("unbind").onclick = async () => {
+      if (
+        !confirm("解除本机绑定并清除同步的关注列表？手动订阅和下载文件会保留。")
+      )
+        return;
+      await api("unbind", {});
+      resetQr();
+      refresh();
+    };
+    $("qr").onclick = async () => {
+      resetQr();
+      $("qr").disabled = true;
+      try {
+        const { image, token } = await api("qr", {});
+        $("code").src = "data:image/png;base64," + image;
+        $("hint").textContent = "请使用哔哩哔哩客户端扫码";
+        async function check() {
+          if (!$("code").hasAttribute("src")) return;
+          let s;
+          try {
+            s = await api("poll", { token });
+          } catch (e) {
+            resetQr();
+            $("hint").textContent = e.message;
+            return;
+          }
+          if (["done", "timeout"].includes(s)) {
+            resetQr();
+            refresh();
+          } else poll = setTimeout(check, 3000);
+          $("hint").textContent = {
+            scan: "等待扫码",
+            confirm: "请在手机上确认",
+            timeout: "已过期，请刷新",
+            done: "绑定成功",
+          }[s];
+        }
+        poll = setTimeout(check, 3000);
+      } finally {
+        $("qr").disabled = false;
+      }
+    };
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</html>

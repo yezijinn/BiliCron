@@ -1,0 +1,19 @@
+services:
+  bilicron:
+    build: .
+    user: "${PUID:-1000}:${PGID:-1000}"
+    restart: unless-stopped
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${PORT:-8787}:8080"
+    environment:
+      TZ: Asia/Shanghai
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?请在 .env 设置管理密码}"
+      DOWNLOAD_ROOT: /downloads
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ${MEDIA_DIR:-./downloads}:/downloads
+      # 取消注释后，在设置中填写对应的容器路径
+      # - /vol1/1000/视频/BiliCron:/downloads/vol1
+      # - /vol2/1000/视频/BiliCron:/downloads/vol2
+    stop_grace_period: 45s

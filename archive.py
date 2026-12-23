@@ -1,0 +1,202 @@
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from shutil import move
+
+BOARD_NAMES = {"ranking": "全站排行榜", "weekly": "每周必看", "popular": "综合热门"}
+PRIORITY = {"sub": 0, "ranking": 1, "weekly": 2, "popular": 3}
+
+
+def winners(snapshots):
+    picked = {}
+    for source in BOARD_NAMES:
+        for x in snapshots.get(source, []):
+            picked.setdefault(x["bvid"], source)
+    return picked
+
+
+def move_plan(parts, parent):
+    moves = {}
+    for _, name in parts:
+        path = Path(name)
+        for ext in (path.suffix, ".xml", ".ass", ".jpg", ".png"):
+            f = path.with_suffix(ext)
+            dest = parent / f.name
+            if f.is_symlink() or dest.is_symlink() or (f.exists() and dest.exists()):
+                raise FileExistsError(str(dest))
+            if f.is_file():
+                moves[f] = dest
+    return moves
+
+
+def transfer_single(parts, parent):
+    for f, dest in move_plan(parts, parent).items():
+        move(str(f), str(dest))
+
+
+def flatten_singles(dbpath, root, flat=True):
+    """Switch single-page archives between flat and nested layouts. P01 stays nested."""
+    moves = {}
+    updates = []
+    cleanup = set()
+    with closing(sqlite3.connect(dbpath, timeout=30)) as db:
+        db.execute("begin immediate")
+        for bv, folder in db.execute("select bvid,folder from archives"):
+            base = Path(folder)
+            if (
+                base.is_symlink()
+                or not base.resolve().is_relative_to(root)
+                or not base.name.endswith("_" + bv)
+            ):
+                raise ValueError("归档路径异常")
+            src, dst = (base, base.parent) if flat else (base.parent, base)
+            parts = db.execute(
+                "select rowid,path from parts where bvid=?", (bv,)
+            ).fetchall()
+            if not parts or not all(
+                Path(f).parent == src and Path(f).stem.startswith(base.name)
+                for _, f in parts
+            ):
+                continue
+            moves.update(move_plan(parts, dst))
+            updates.extend((str(dst / Path(f).name), rid) for rid, f in parts)
+            if flat:
+                cleanup.add(src)
+        completed = []
+        try:
+            for f, dest in moves.items():
+                dest.parent.mkdir(exist_ok=True, parents=True)
+                f.rename(dest)
+                completed.append((f, dest))
+            db.executemany("update parts set path=? where rowid=?", updates)
+            db.commit()
+        except Exception:
+            for f, dest in reversed(completed):
+                dest.rename(f)
+            raise
+        for folder in cleanup:
+            if folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
+    return len(updates)
+
+
+def relocate(dbpath, root, bv, source, parent):
+    """Keep the highest-priority assignment ever seen for a BV and all its parts."""
+    with closing(sqlite3.connect(dbpath, timeout=20)) as db:
+        db.execute("begin immediate")
+        row = db.execute(
+            "select source,folder from archives where bvid=?", (bv,)
+        ).fetchone()
+        parts = db.execute(
+            "select rowid,path from parts where bvid=?", (bv,)
+        ).fetchall()
+        old = Path(row[1]) if row else Path(parts[0][1]).parent if parts else None
+        if old and not old.resolve().is_relative_to(root):
+            raise ValueError("无效的旧目录")
+        if row and PRIORITY[row[0]] <= PRIORITY[source]:
+            return old
+        if old is None:
+            return None
+        flat = bool(parts) and all(
+            Path(f).parent == old.parent and Path(f).stem.startswith(old.name)
+            for _, f in parts
+        )
+        if (
+            not old.name.endswith("_" + bv)
+            or not flat
+            and any(Path(path).parent != old for _, path in parts)
+        ):
+            raise ValueError("归档记录冲突")
+        new = parent / old.name
+        if not new.resolve().is_relative_to(root):
+            raise ValueError("无效的目标目录")
+        if old != new:
+            new.parent.mkdir(exist_ok=True, parents=True)
+            if flat:
+                transfer_single(parts, new.parent)
+            elif old.exists():
+                if new.exists() or new.is_symlink():
+                    raise FileExistsError(str(new))
+                move(str(old), str(new))
+            db.executemany(
+                "update parts set path=? where rowid=?",
+                [
+                    (str((new.parent if flat else new) / Path(path).name), rid)
+                    for rid, path in parts
+                ],
+            )
+        db.execute(
+            "insert or replace into archives values(?,?,?)", (bv, source, str(new))
+        )
+        db.commit()
+        if (
+            not row
+            and old != new
+            and old.parent != root
+            and old.parent.name not in BOARD_NAMES.values()
+        ):
+            try:
+                old.parent.rmdir()
+            except OSError:
+                pass
+        return new
+
+
+def migrate_names(dbpath, root):
+    """Normalize managed paths only. Never overwrite unrelated files."""
+    import re
+    from shutil import copyfile
+
+    with closing(sqlite3.connect(dbpath)) as db:
+        for bv, folder in db.execute("select bvid,folder from archives").fetchall():
+            old = Path(folder)
+            if (
+                not old.resolve().is_relative_to(root)
+                or not old.name.endswith("_" + bv)
+                or old.is_symlink()
+            ):
+                raise ValueError("归档路径异常")
+            new = old.with_name(
+                re.sub(r"^(\d{4})-(\d\d)-(\d\d)_", r"\1\2\3_", old.name)
+            )
+            rows = db.execute(
+                "select rowid,path from parts where bvid=?", (bv,)
+            ).fetchall()
+            updates = []
+            for rid, name in rows:
+                p = Path(name)
+                if p.parent not in (old, old.parent) or p.is_symlink():
+                    raise ValueError("文件路径异常")
+                dest = (new if p.parent == old else new.parent) / p.name.replace(
+                    old.name, new.name, 1
+                )
+                updates.append((str(dest), rid))
+            if old != new and old.is_dir():
+                if new.exists() or new.is_symlink():
+                    raise FileExistsError(str(new))
+                old.rename(new)
+            for (rid, name), (dest, _) in zip(rows, updates):
+                p = Path(name)
+                dest = Path(dest)
+                for ext in (p.suffix, ".xml", ".ass", ".jpg", ".png"):
+                    src = dest.parent / p.with_suffix(ext).name
+                    target = dest.with_suffix(ext)
+                    if src != target and src.exists():
+                        if target.exists() or target.is_symlink():
+                            raise FileExistsError(str(target))
+                        src.rename(target)
+            poster = new / "poster.jpg"
+            if poster.is_file() and not poster.is_symlink() and updates:
+                for dest, _ in updates:
+                    jpg = Path(dest).with_suffix(".jpg")
+                    if jpg.is_symlink():
+                        raise ValueError("封面路径异常")
+                    if not jpg.exists():
+                        tmp = jpg.with_suffix(".jpg.tmp")
+                        copyfile(poster, tmp)
+                        tmp.replace(jpg)
+                if all(Path(d).with_suffix(".jpg").stat().st_size for d, _ in updates):
+                    poster.unlink()
+            db.executemany("update parts set path=? where rowid=?", updates)
+            db.execute("update archives set folder=? where bvid=?", (str(new), bv))
+            db.commit()
