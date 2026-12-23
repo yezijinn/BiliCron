@@ -29,8 +29,10 @@ from fastapi.responses import FileResponse, Response
 from PIL import Image
 from pydantic import BaseModel, Field, field_validator
 
+import feeds
 from archive import (
     BOARD_NAMES,
+    SOURCE_NAMES,
     available_base,
     flatten_singles,
     migrate_names,
@@ -53,6 +55,10 @@ manual_pending = False
 progress = ""
 qr_sessions = {}
 account_lock = asyncio.Lock()
+quick_tasks = {}
+quick_status = {}
+video_locks = {}
+slots = asyncio.Semaphore(2)
 
 
 def sql(q, args=()):
@@ -142,6 +148,15 @@ class Boards(BaseModel):
     limit: int = Field(20, ge=1, le=50)
 
 
+class Social(BaseModel):
+    favorite: bool = False
+    like: bool = False
+
+
+def social():
+    return Social(**get("social", {}))
+
+
 def boards():
     return Boards(**get("boards", {}))
 
@@ -209,6 +224,11 @@ async def lifespan(app):
     task = None
     scheduler = AsyncIOScheduler(timezone=TZ)
     account_lock = asyncio.Lock()
+    global slots
+    slots = asyncio.Semaphore(2)
+    video_locks.clear()
+    quick_tasks.clear()
+    quick_status.clear()
     qr_sessions.clear()
     if os.getenv("ADMIN_PASSWORD") == "请换成自己的随机长密码":
         raise RuntimeError("请替换示例管理密码，或留空以关闭验证")
@@ -260,6 +280,8 @@ async def lifespan(app):
     scheduler.shutdown(wait=False)
     if task and not task.done():
         task.cancel()
+    for job in list(quick_tasks.values()):
+        job.cancel()
     log.removeHandler(h)
     h.close()
 
@@ -349,6 +371,8 @@ async def bind(d=None):
             put("profile", {**get("profile", {}), "valid": False})
         raise HTTPException(400, "无法验证登录，请检查 Cookie 或网络")
     if d:
+        if (busy() or quick_tasks) and get("profile", {}).get("uid") != profile["uid"]:
+            raise HTTPException(409, "有任务运行中，请稍后再切换账号")
         tmp = cookies.with_suffix(".tmp")
         tmp.write_text(
             "# Netscape HTTP Cookie File\n"
@@ -384,7 +408,7 @@ async def check():
 @app.post("/unbind")
 async def unbind():
     async with account_lock:
-        if busy():
+        if busy() or quick_tasks:
             raise HTTPException(409, "请等当前任务结束后再解除绑定")
         qr_sessions.clear()
         cookies.unlink(missing_ok=True)
@@ -459,6 +483,8 @@ async def state():
         config=config(),
         active_layout=get("active_layout"),
         boards=boards(),
+        social=social(),
+        quick=quick_status,
         snapshots=get("snapshots", {}),
         profile=get("profile", {}),
         subs=subscriptions(),
@@ -494,7 +520,7 @@ def apply_layout(layout):
 async def save(c: Config):
     directory(c.path)
     cron = trigger(c)
-    if not busy() and c.layout != get("active_layout"):
+    if not busy() and not quick_tasks and c.layout != get("active_layout"):
         apply_layout(c.layout)
     scheduler.reschedule_job("daily", trigger=cron)
     put("config", c.model_dump(mode="json"))
@@ -766,7 +792,11 @@ async def part(v, info, p, target, cfg, archive=None):
                     )
                 if f == movie and active_batch.get() is not None:
                     await active_batch.get().before_download()
-                elif f != ass and not existing:
+                elif (
+                    f != ass
+                    and not existing
+                    and not (info.get("_quick") and f == movie and n == 1)
+                ):
                     await pause()
                 if f == movie:
                     extra = (
@@ -774,9 +804,10 @@ async def part(v, info, p, target, cfg, archive=None):
                         if info.get("episode_id")
                         else ()
                     )
-                    await asyncio.to_thread(
-                        download, bv, n, movie, cookies, cfg.codec, *extra
-                    )
+                    async with slots:
+                        await asyncio.to_thread(
+                            download, bv, n, movie, cookies, cfg.codec, *extra
+                        )
                     record("处理中")
                 elif f == xml:
                     await fetch_xml(v, cid, xml, bool(segments and cfg.ass), segments)
@@ -1143,16 +1174,48 @@ async def series_jobs(cfg, c, seen, batch):
                 raise
 
 
+def video_lock(bv):
+    return video_locks.setdefault(bv, asyncio.Lock())
+
+
 async def process(
-    bv, target, c, cfg, seen, uid=None, source="sub", batch=None, episode=None
+    bv,
+    target,
+    c,
+    cfg,
+    seen,
+    uid=None,
+    source="sub",
+    batch=None,
+    episode=None,
+    prepared=None,
+):
+    async with video_lock(bv):
+        return await process_locked(
+            bv, target, c, cfg, seen, uid, source, batch, episode, prepared
+        )
+
+
+async def process_locked(
+    bv, target, c, cfg, seen, uid, source, batch, episode, prepared
 ):
     if bv in seen:
         return
     seen.add(bv)
     try:
-        await pause()
-        v = video.Video(bvid=bv, credential=c)
-        info = await v.get_info()
+        if prepared:
+            v, info = prepared
+            info["_quick"] = True
+        else:
+            await pause()
+            v = video.Video(bvid=bv, credential=c)
+            info = await v.get_info()
+        if not episode and (
+            info.get("redirect_url")
+            or sql("select 1 from archives where source='series' and bvid=?", (bv,))
+        ):
+            log.info("%s 番剧由番剧订阅独立管理", bv)
+            return
         if not info["pages"]:
             raise ValueError("缺少分 P")
         if episode:
@@ -1170,7 +1233,24 @@ async def process(
             parent = target / rel.parent
         else:
             rel = names(info, info["pages"][0])[0]
-            parent = target / (BOARD_NAMES[source] if source != "sub" else rel.parent)
+            if source != "sub":
+                rule = next(
+                    (
+                        r
+                        for r in subscriptions()
+                        if r["enabled"] and r["uid"] == info["owner"].get("mid")
+                    ),
+                    None,
+                )
+                if rule:
+                    uid = rule["uid"]
+                    target = directory(rule["path"] or cfg.path)
+                    source = "sub"
+                elif source == "like" and not prepared and c and c.has_sessdata():
+                    await pause()
+                    if await v.has_favoured():
+                        source = "favorite"
+            parent = target / (SOURCE_NAMES[source] if source != "sub" else rel.parent)
         if uid:
             # Keep existing co-author folders, avoid spawning new ones for collaborations.
             current = sql("select name from subs where uid=?", (uid,))
@@ -1191,6 +1271,7 @@ async def process(
                 raise ValueError("非法归档路径")
             sql("insert into archives values(?,?,?)", (bv, source, str(archive)))
         pages = info["pages"]
+        put("pages:" + bv, len(pages))
         combined = sql(
             "select path,segments from parts where bvid=? and segments!=''", (bv,)
         )
@@ -1207,7 +1288,19 @@ async def process(
             await job()
         elif not missing.intersection(batch.reserved):
             batch.reserved.update(missing)
-            batch.jobs.append((bv, job))
+
+            async def queued():
+                async with video_lock(bv):
+                    current = sql("select folder from archives where bvid=?", (bv,))
+                    await download_post(
+                        v,
+                        info,
+                        target,
+                        cfg,
+                        Path(current[0]["folder"]) if current else archive,
+                    )
+
+            batch.jobs.append((bv, queued))
         else:
             log.info("%s 已有相同 CID 排队，跳过重复下载", bv)
     except Exception as e:
@@ -1294,6 +1387,16 @@ async def run(sync_only, resume=False, manual=False):
                     return
         if manual:
             await flush()
+        if social().favorite or social().like:
+            try:
+                await social_jobs(c, cfg, seen, batch)
+            except Exception as ex:
+                log.error("账号动态检查失败 %s", reason(ex))
+                if "风控" in reason(ex):
+                    raise
+            if manual:
+                await flush()
+        if manual:
             progress = "正在获取榜单"
             snapshots = await collect_boards(boards())
         picks = winners(snapshots)
@@ -1315,6 +1418,7 @@ async def run(sync_only, resume=False, manual=False):
         progress = "正在检查番剧"
         await series_jobs(cfg, c, seen, batch)
         await flush()
+        finish_social(batch)
         if manual:
             progress = "正在更新旧视频弹幕"
             await refresh_recent(c, cfg, started)
@@ -1323,7 +1427,7 @@ async def run(sync_only, resume=False, manual=False):
         log.error("任务提前结束 %s", reason(e))
     finally:
         log.info("本次任务结束")
-        if get("active_layout") != config().layout:
+        if not quick_tasks and get("active_layout") != config().layout:
             try:
                 apply_layout(config().layout)
             except HTTPException:
@@ -1365,3 +1469,175 @@ async def trigger_manual():
 
     task = asyncio.create_task(dispatch())
     return {"queued": previous is not None}
+
+
+@app.post("/social")
+async def save_social(value: Social):
+    put("social", value.model_dump())
+
+
+def complete(bv, full=True):
+    rows = sql("select path,error,segments from parts where bvid=?", (bv,))
+    return (
+        bool(rows)
+        and (bool(rows[0]["segments"]) or len(rows) >= get("pages:" + bv, 1))
+        and all(exists(Path(r["path"])) and (not full or not r["error"]) for r in rows)
+    )
+
+
+async def social_jobs(c, cfg, seen, batch):
+    global progress
+    settings = social()
+    if not c or not c.has_sessdata():
+        log.warning("收藏和点赞需要先绑定 B 站账号")
+        return
+    await pause()
+    uid = int((await user.get_self_info(c))["mid"])
+    if uid != get("profile", {}).get("uid"):
+        raise ValueError("账号不匹配")
+    batch.social_keys = []
+    for source in ("favorite", "like"):
+        if not getattr(settings, source):
+            continue
+        label = SOURCE_NAMES[source]
+        progress = f"读取账号{label}"
+        key = f"social:{uid}:{source}"
+        old = get(key, {})
+        try:
+            items = (
+                await feeds.favorites(uid, c, pause, old.get("stamp"))
+                if source == "favorite"
+                else await feeds.likes(uid, c, pause)
+            )
+            state = feeds.advance(source, old, items)
+            put(key, state)
+        except Exception as e:
+            log.error("%s读取失败，保留上次进度 · %s", label, reason(e))
+            if "风控" in reason(e):
+                raise
+            state = old
+        batch.social_keys.append(key)
+        pending = state.get("pending", [])
+        log.info("%s · 待核对 %d 条", label, len(pending))
+        for i, bv in enumerate(pending, 1):
+            progress = f"检查{label} {i}/{len(pending)}"
+            await process(
+                bv, directory(cfg.path), c, cfg, seen, source=source, batch=batch
+            )
+
+
+def finish_social(batch):
+    for key in getattr(batch, "social_keys", []):
+        state = get(key, {})
+        if state:
+            state["pending"] = [bv for bv in state["pending"] if not complete(bv)]
+            put(key, state)
+
+
+async def social_only():
+    global progress
+    try:
+        batch = DownloadBatch()
+        await social_jobs(cred(), config(), set(), batch)
+        await batch.execute()
+        finish_social(batch)
+    except Exception as ex:
+        log.error("账号动态检查中止 %s", reason(ex))
+    finally:
+        log.info("账号动态检查结束")
+
+
+@app.post("/social-run")
+async def start_social():
+    global task
+    if busy():
+        raise HTTPException(409, "已有任务运行，请稍后重试")
+    if not cred().has_sessdata():
+        raise HTTPException(400, "请先绑定 B 站账号")
+    task = asyncio.create_task(social_only())
+
+
+class Direct(BaseModel):
+    text: str = Field(min_length=1, max_length=4096)
+
+
+async def direct_source(v, info, c):
+    if any(r["enabled"] and r["uid"] == info["owner"]["mid"] for r in subscriptions()):
+        return "direct"  # process_locked resolves the subscription and its custom root.
+    if c.has_sessdata():
+        if await v.has_favoured():
+            return "favorite"
+        if await v.has_liked():
+            return "like"
+    return winners(get("snapshots", {})).get(info["bvid"], "direct")
+
+
+@app.post("/direct")
+async def direct(req: Direct):
+    try:
+        bv = await feeds.parse_video(req.text)
+    except (ValueError, httpx.HTTPError):
+        raise HTTPException(
+            400, "无法识别，请粘贴一条 B 站视频链接、b23.tv 短链或 BV 号"
+        )
+    if bv in quick_tasks or video_lock(bv).locked():
+        return dict(bvid=bv, message="该视频正在处理，请勿重复提交")
+    if complete(bv, False):
+        return dict(bvid=bv, message="该视频已经下载，已跳过")
+    if len(quick_tasks) >= 2:
+        raise HTTPException(409, "已有两条链接正在处理，请稍后再试")
+    c = cred()
+    cfg = config()
+
+    async def start_video():
+        try:
+            v = video.Video(bvid=bv, credential=c)
+            info = await v.get_info()
+            if info.get("redirect_url"):
+                quick_status[bv] = "番剧请使用下载设置中的番剧订阅"
+                return
+            if info.get("bvid") != bv or not info.get("pages"):
+                raise ValueError("无效视频")
+            if not missing_media(info["pages"]):
+                quick_status[bv] = "已下载相同 CID 的视频，已跳过"
+                return
+            source = await direct_source(v, info, c)
+            quick_status[bv] = "正在下载 · " + info["title"]
+            await process(
+                bv,
+                directory(cfg.path),
+                c,
+                cfg,
+                set(),
+                source=source,
+                prepared=(v, info),
+            )
+            rows = sql("select path,error from parts where bvid=?", (bv,))
+            if complete(bv, False):
+                quick_status[bv] = (
+                    ("下载完成" if complete(bv) else "视频已保存，外挂文件待重试")
+                    + " · "
+                    + rows[0]["path"]
+                )
+            else:
+                quick_status[bv] = "下载失败，请查看下载记录和日志"
+        except Exception as ex:
+            quick_status[bv] = "未能获取视频，请检查链接、账号或视频可用性"
+            log.error("%s 单条下载失败 %s", bv, reason(ex))
+        finally:
+            quick_tasks.pop(bv, None)
+            if (
+                not quick_tasks
+                and not busy()
+                and get("active_layout") != config().layout
+            ):
+                apply_layout(config().layout)
+
+    if len(quick_status) >= 30:
+        for old in list(quick_status):
+            if old not in quick_tasks:
+                quick_status.pop(old)
+                break
+    quick_status[bv] = "正在识别视频"
+    quick_tasks[bv] = asyncio.create_task(start_video())
+    return dict(bvid=bv, message="已立即启动", started=True)

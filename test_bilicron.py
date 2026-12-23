@@ -763,6 +763,7 @@ def test_manual_queue(monkeypatch):
 
 
 def test_manual_priority(monkeypatch):
+    monkeypatch.setattr(main, "social", main.Social)
     events = []
 
     async def posts(*args):
@@ -807,3 +808,162 @@ def test_manual_priority(monkeypatch):
         "boards",
         "refresh",
     ]
+
+
+def test_reference_parser(monkeypatch):
+    import feeds
+
+    bv = "BV15KU6z3EpN"
+    for text in [
+        bv,
+        "bv15KU6z3EpN",
+        "https://m.bilibili.com/video/" + bv + "?p=2",
+        "【标题】 https://www.bilibili.com/video/" + bv + "/?share=1",
+    ]:
+        assert asyncio.run(feeds.parse_video(text)) == bv
+    for text in [
+        "https://www.bilibili.com.evil/video/" + bv,
+        "https://www.bilibili.com@evil.com/video/" + bv,
+        bv + "extra",
+        "https://b23.tv/../private",
+        "https://www.bilibili.com/bangumi/play/ep1",
+    ]:
+        with pytest.raises(ValueError):
+            asyncio.run(feeds.parse_video(text))
+
+    async def mock(request):
+        return feeds.httpx.Response(
+            302,
+            headers={
+                "location": "http://127.0.0.1/private"
+                if request.url.path == "/bad"
+                else "https://www.bilibili.com/video/" + bv
+            },
+        )
+
+    cls = feeds.httpx.AsyncClient
+    monkeypatch.setattr(
+        feeds.httpx,
+        "AsyncClient",
+        lambda **kw: cls(transport=feeds.httpx.MockTransport(mock), **kw),
+    )
+    assert asyncio.run(feeds.parse_video("【分享】 https://b23.tv/abc")) == bv
+    with pytest.raises(ValueError):
+        asyncio.run(feeds.parse_video("https://b23.tv/bad"))
+
+
+def test_feed_boundaries():
+    import feeds
+
+    rows = [str(i) for i in range(20)]
+    for k, data in [("like", rows), ("favorite", {x: 100 - int(x) for x in rows})]:
+        init = feeds.advance(k, {}, data)
+        assert init["pending"] == rows[:10]
+        init["pending"] = ["3"]
+        assert feeds.advance(k, init, data)["pending"] == ["3"]
+        update = ["new", *rows[:19]] if k == "like" else {"new": 100, **data}
+        assert feeds.advance(k, init, update)["pending"] == ["3", "new"]
+
+
+def test_direct_and_promotions(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    monkeypatch.setattr(main, "pause", AsyncMock())
+    bv = "BV15KU6z3EpN"
+    v = AsyncMock()
+    v.get_info.return_value = dict(
+        bvid=bv,
+        pubdate=1704067200,
+        owner=dict(name="甲", mid=55),
+        title="测试",
+        pages=[dict(page=1, cid=7, part="一")],
+    )
+    v.get_danmaku_xml.return_value = "<i></i>"
+    monkeypatch.setattr(main.video, "Video", lambda **kw: v)
+    calls = []
+
+    def download(bv, page, dest, *_):
+        calls.append(bv)
+        dest.write_bytes(b"movie")
+
+    monkeypatch.setattr(main, "download", download)
+    with TestClient(main.app) as client:
+        client.headers.update({"X-BiliCron": "1"})
+        client.post("/config", json={"cover": False, "ass": False})
+        assert client.post("/direct", json={"text": "invalid"}).status_code == 400
+        assert client.post("/direct", json={"text": bv}).json()["started"]
+        import time
+
+        for _ in range(100):
+            if not main.quick_tasks:
+                break
+            time.sleep(0.01)
+        assert (
+            "已完成" in client.post("/direct", json={"text": bv}).json()["message"]
+            or "已经下载" in client.post("/direct", json={"text": bv}).json()["message"]
+        )
+        for src, folder in [
+            ("direct", "独立下载"),
+            ("like", "点赞"),
+            ("favorite", "收藏"),
+            ("popular", "收藏"),
+        ]:
+            asyncio.run(
+                main.process(bv, main.root, None, main.config(), set(), source=src)
+            )
+            path = Path(main.sql("select path from parts")[0]["path"])
+            assert path.parent.name == folder and path.with_suffix(".xml").exists()
+        client.post("/sub", json={"uid": 55, "path": "盘二"})
+        asyncio.run(
+            main.process(bv, main.root, None, main.config(), set(), source="like")
+        )
+        assert (
+            Path(main.sql("select path from parts")[0]["path"]).parent
+            == main.root / "盘二" / "甲"
+        )
+        assert calls == [bv]
+
+
+def test_favorites_pagination(monkeypatch):
+    import feeds
+
+    folders = AsyncMock(
+        return_value={"list": [dict(id=1, media_count=25), dict(id=2, media_count=2)]}
+    )
+
+    def item(n, t, kind=2):
+        return dict(bvid=f"BV1{n:09}", type=kind, fav_time=t)
+
+    content = AsyncMock(
+        side_effect=[
+            dict(medias=[item(1, 200)], has_more=True),
+            dict(medias=[item(2, 150), item(3, 10)], has_more=False),
+            dict(medias=[item(2, 210), item(4, 220, 24)], has_more=False),
+        ]
+    )
+    monkeypatch.setattr(feeds.favorite_list, "get_video_favorite_list", folders)
+    monkeypatch.setattr(feeds.favorite_list, "get_video_favorite_list_content", content)
+    found = asyncio.run(feeds.favorites(1, None, AsyncMock(), 100))
+    assert feeds.advance("favorite", dict(stamp=100), found)["pending"] == [
+        item(2, 210)["bvid"],
+        item(1, 200)["bvid"],
+    ]
+    assert content.await_count == 3
+
+
+def test_activity_classification(monkeypatch):
+    monkeypatch.setattr(main, "subscriptions", lambda: [])
+    monkeypatch.setattr(main, "get", lambda *_: {"ranking": [{"bvid": "BVtest"}]})
+    info = {"owner": {"mid": 1}, "bvid": "BVtest"}
+    v = AsyncMock()
+    c = main.Credential(sessdata="example")
+    for fav, liked, expected in [
+        (True, True, "favorite"),
+        (False, 1, "like"),
+        (False, 0, "ranking"),
+    ]:
+        v.has_favoured.return_value = fav
+        v.has_liked.return_value = liked
+        assert asyncio.run(main.direct_source(v, info, c)) == expected
+    assert asyncio.run(main.direct_source(v, dict(info, bvid="other"), c)) == "direct"

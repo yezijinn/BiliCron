@@ -372,6 +372,46 @@
     </nav>
     <section>
       <article>
+        <form id="directForm">
+          <div class="row">
+            <h2>单条下载</h2>
+            <input
+              name="text"
+              placeholder="粘贴 B 站视频链接、b23.tv 短链或 BV 号"
+              required
+              maxlength="4096"
+              style="flex: 1; min-width: 210px"
+            />
+            <button class="primary">立即下载</button>
+          </div>
+          <small
+            id="directResult"
+            style="display: block; overflow-wrap: anywhere; margin-top: 10px"
+            aria-live="polite"
+            >已有视频自动跳过，未命中其他分类的投稿放进「独立下载」。</small
+          >
+        </form>
+      </article>
+      <article>
+        <form id="socialForm">
+          <div class="row">
+            <h2>账号动态</h2>
+            <div class="actions">
+              <label
+                ><input type="checkbox" name="favorite" />自动下载收藏</label
+              >
+              <label><input type="checkbox" name="like" />自动下载点赞</label>
+              <button>保存</button
+              ><button id="socialNow" type="button">保存并检查</button>
+            </div>
+          </div>
+          <small
+            >需绑定 B 站账号。首次各取最近 10
+            条，之后定时检查新增。收藏合并所有个人收藏夹，点赞只能看到最近一批，间隔内点赞过多可能遗漏。</small
+          >
+        </form>
+      </article>
+      <article>
         <form id="boards">
           <div class="row">
             <h2>榜单订阅</h2>
@@ -405,7 +445,8 @@
             >
           </div>
           <small
-            >按原始名次选取，去重优先级为 UP 主订阅 ＞ 全站排行榜 ＞ 每周必看 ＞
+            >按原始名次选取，去重优先级为 UP 主订阅 ＞ 收藏 ＞ 点赞 ＞
+            全站排行榜 ＞ 每周必看 ＞
             综合热门。榜单按榜名归档。弹幕更新天数可在下载设置中修改。</small
           >
         </form>
@@ -762,6 +803,7 @@
       if (first) {
         fill($("cfg"), state.config);
         fill($("boards"), state.boards);
+        fill($("socialForm"), state.social);
         first = false;
       }
       $("status").textContent = state.running ? "● 运行中" : "● 空闲";
@@ -772,6 +814,10 @@
         state.subs.filter((s) => s.enabled).length + " / " + state.subs.length;
       $("counts").textContent =
         c.total - c.errors - c.pending + " / " + c.errors;
+      $("socialNow").disabled = state.running;
+      if (currentBV && state.quick?.[currentBV])
+        $("directResult").textContent =
+          currentBV + " · " + state.quick[currentBV];
       $("manual").disabled = state.manual_pending;
       $("manualState").textContent =
         (state.progress ||
@@ -856,6 +902,38 @@
         refresh();
       } catch (err) {
         $("problem").textContent = err.message;
+      }
+    };
+    let currentBV = "";
+    $("socialForm").onsubmit = async (e) => {
+      e.preventDefault();
+      await api("social", read(e.target));
+      notify("账号动态设置已保存");
+    };
+    $("socialNow").onclick = async () => {
+      const opts = read($("socialForm"));
+      if (!opts.favorite && !opts.like) return notify("请至少选择一项");
+      await api("social", opts);
+      await api("social-run", {});
+      notify("已开始检查账号动态");
+      refresh();
+    };
+    $("directForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = e.target.querySelector("button");
+      btn.disabled = true;
+      currentBV = "";
+      $("directResult").textContent = "正在识别…";
+      try {
+        const r = await api("direct", { text: e.target.elements.text.value });
+        currentBV = r.started ? r.bvid : "";
+        $("directResult").textContent = r.bvid + " · " + r.message;
+        notify(r.message);
+        if (r.started) e.target.reset();
+      } catch (err) {
+        $("directResult").textContent = err.message;
+      } finally {
+        btn.disabled = false;
       }
     };
     $("boards").onsubmit = async (e) => {

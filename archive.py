@@ -5,7 +5,8 @@ from pathlib import Path
 from shutil import move
 
 BOARD_NAMES = {"ranking": "全站排行榜", "weekly": "每周必看", "popular": "综合热门"}
-PRIORITY = {"sub": 0, "ranking": 1, "weekly": 2, "popular": 3, "series": 4}
+SOURCE_NAMES = {"favorite": "收藏", "like": "点赞", **BOARD_NAMES, "direct": "独立下载"}
+PRIORITY = {key: i for i, key in enumerate(["sub", *SOURCE_NAMES, "series"])}
 
 
 def winners(snapshots):
