@@ -1,3 +1,4 @@
+import random
 import re
 import secrets
 import subprocess
@@ -22,9 +23,9 @@ def clean(s):
 
 def names(info, p):
     stamp = day(info["pubdate"]).replace("-", "")
-    base = f"{stamp}_{clean(info['title'])}_{info['bvid']}"
+    base = f"{clean(info['title'])}_{stamp}"
     multi = len(info["pages"]) > 1
-    stem = f"P{p['page']:02}_{clean(p['part'])}" if multi else base
+    stem = f"{clean(p['part'])}_P{p['page']:02}_{stamp}" if multi else base
     return (
         Path(clean(info["owner"]["name"])) / base,
         stem,
@@ -100,7 +101,7 @@ def mux(files, out):
     subprocess.run(args, check=True, capture_output=True)
 
 
-def download(bv, page, dest, cookies, codec):
+def download(bv, page, dest, cookies, codec, episode_id=None, expected=0):
     folder = dest.parent
     prefix = ".bilicron-" + secrets.token_hex(10) + "-"
     try:
@@ -110,6 +111,8 @@ def download(bv, page, dest, cookies, codec):
             logger=Quiet(),
             socket_timeout=40,
             retries=3,
+            concurrent_fragment_downloads=1,
+            sleep_interval_requests=random.uniform(1, 3),
             format=lambda ctx: iter(select(ctx["formats"], codec)),
             fixup="never",
             outtmpl=str(folder).replace("%", "%%")
@@ -121,11 +124,32 @@ def download(bv, page, dest, cookies, codec):
             if cookies.exists():
                 y.cookiejar.load(str(cookies))
             info = y.extract_info(
-                f"https://www.bilibili.com/video/{bv}/?p={page}", download=True
+                f"https://www.bilibili.com/bangumi/play/ep{episode_id}"
+                if episode_id
+                else f"https://www.bilibili.com/video/{bv}/?p={page}",
+                download=True,
             )
             files = [x["filepath"] for x in info["requested_downloads"]]
         out = folder / (prefix + "final" + dest.suffix)
         mux(files, out)
+        if episode_id:
+            actual = float(
+                subprocess.check_output(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "format=duration",
+                        "-of",
+                        "csv=p=0",
+                        str(out),
+                    ],
+                    timeout=30,
+                )
+            )
+            if abs(actual - expected) > max(2, expected * 0.02):
+                raise ValueError("剧集时长异常")
         out.replace(dest)
     finally:
         for f in folder.glob(prefix + "*"):

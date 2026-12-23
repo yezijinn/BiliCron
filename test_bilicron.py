@@ -356,3 +356,314 @@ def test_login_flow(tmp_path, monkeypatch):
         assert c.post("/cookie", content="SESSDATA=sample; bili_jct=test").is_success
         assert c.post("/unbind").is_success
         assert c.get("/state").json()["profile"] == {}
+
+
+def test_no_password_and_title_column(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    with TestClient(main.app) as client:
+        assert client.get("/state").status_code == 200
+        assert (
+            client.get("/state", headers={"Sec-Fetch-Site": "cross-site"}).status_code
+            == 403
+        )
+        assert client.post("/sub", json={"uid": 1}).status_code == 403
+        main.sql("insert into parts(bvid,cid,page,title) values('BV1',1,1,'测试标题')")
+        assert client.get("/state").json()["parts"][0]["title"] == "测试标题"
+
+
+def test_title_migration_and_collisions(tmp_path, monkeypatch):
+    from archive import migrate_titles
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    with TestClient(main.app):
+        for i in [1, 2]:
+            base = main.root / f"20261223_同名_BV{i}"
+            movie = base.with_suffix(".mkv")
+            movie.write_bytes(str(i).encode())
+            movie.with_suffix(".xml").write_text("<i/>")
+            main.sql("insert into archives values(?,?,?)", (f"BV{i}", "sub", str(base)))
+            main.sql(
+                "insert into parts(bvid,cid,page,path) values(?,?,1,?)",
+                (f"BV{i}", i, str(movie)),
+            )
+        for _ in range(2):
+            migrate_titles(main.data / "state.db", main.root, {})
+        for m in ["同名_20261223.mkv", "同名_2_20261223.mkv"]:
+            assert (main.root / m).exists() and (main.root / m).with_suffix(
+                ".xml"
+            ).exists()
+        main.apply_layout("nested")
+        assert (main.root / "同名_20261223" / "同名_20261223.mkv").exists()
+        main.apply_layout("flat")
+        assert len(list(main.root.glob("*.mkv"))) == 2
+
+
+@pytest.mark.parametrize(
+    "duration,should_merge", [("1800", False), ("1800.01", False), ("1799.999", True)]
+)
+def test_merge_threshold(tmp_path, monkeypatch, duration, should_merge):
+    from decimal import Decimal
+
+    import join_parts
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.setenv("ADMIN_PASSWORD", "test")
+    with TestClient(main.app):
+        base = main.root / "测试_20261212"
+        base.mkdir()
+        pages = []
+        for i in [1, 2]:
+            path = base / f"视频_P0{i}_20261212.mkv"
+            path.write_bytes(b"media")
+            path.with_suffix(".xml").write_bytes(
+                f"<i><chatid>{i}</chatid></i>".encode()
+            )
+            main.sql(
+                "insert into parts(bvid,cid,page,path,video,xml,error,downloaded) values('BV1',?,?,?,1,1,'',1)",
+                (i, i, str(path)),
+            )
+            pages.append(dict(page=i, cid=i))
+        monkeypatch.setattr(
+            join_parts, "inspect_media", lambda p: (Decimal(duration), None, None)
+        )
+
+        def fail(*args):
+            raise RuntimeError("模拟合并失败")
+
+        monkeypatch.setattr(join_parts, "concatenate", fail)
+        args = (
+            main.data / "state.db",
+            main.root,
+            base,
+            "BV1",
+            pages,
+            main.Config(ass=False),
+        )
+        if should_merge:
+            with pytest.raises(RuntimeError):
+                join_parts.merge_short(*args)
+        else:
+            assert "60" in join_parts.merge_short(*args)
+        assert len(list(base.glob("*.mkv"))) == 2
+
+
+def test_joined_xml_refresh(tmp_path, monkeypatch):
+    import json
+    from xml.etree import ElementTree as ET
+
+    monkeypatch.setattr(main, "pause", AsyncMock())
+    v = AsyncMock()
+    v.get_danmaku_xml.side_effect = [
+        f'<i><chatid>{i}</chatid><d p="1.25,1,25,16777215,0,0,0,0">hi</d></i>'
+        for i in (7, 8)
+    ]
+    xml = tmp_path / "joined.xml"
+    manifest = [dict(cid=7, offset="0"), dict(cid=8, offset="12.375")]
+    asyncio.run(main.fetch_xml(v, 7, xml, True, json.dumps(manifest)))
+    assert [x.get("p").split(",")[0] for x in ET.parse(xml).findall("d")] == [
+        "1.25",
+        "13.625",
+    ]
+    assert xml.with_suffix(".ass").exists()
+
+
+def test_short_merge_end_to_end(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+
+    import join_parts
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("requires ffmpeg and ffprobe")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    with TestClient(main.app) as client:
+        base = main.root / "合并测试_20261223"
+        base.mkdir()
+        pages = [dict(page=i, cid=100 + i, part=f"第{i}段") for i in (1, 2)]
+        for i in (1, 2):
+            path = base / f"第{i}段_P0{i}_20261223.mkv"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=size=160x120:rate=25",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440",
+                    "-t",
+                    "1",
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "aac",
+                    str(path),
+                ],
+                check=True,
+            )
+            path.with_suffix(".xml").write_text(
+                f'<i><chatid>{100 + i}</chatid><d p="0.1,1,25,16777215,0,0,0,0">hi</d></i>'
+            )
+            path.with_suffix(".jpg").write_bytes(b"cover")
+            main.sql(
+                "insert into parts(bvid,cid,page,path,video,xml,error,downloaded,title,part_title) values('BVsample',?,?,?,1,1,'',1,'合并测试',?)",
+                (100 + i, i, str(path), f"第{i}段"),
+            )
+        assert "已无损合并" in join_parts.merge_short(
+            main.data / "state.db", main.root, base, "BVsample", pages, main.Config()
+        )
+        assert not base.exists()
+        assert {p.suffix for p in main.root.iterdir()} == {
+            ".mkv",
+            ".jpg",
+            ".xml",
+            ".ass",
+        }
+        record = client.get("/state").json()["parts"][0]
+        assert record["title"] == "合并测试" and record["part_count"] == 2
+        assert [
+            x["cid"]
+            for x in json.loads(main.sql("select segments from parts")[0]["segments"])
+        ] == [101, 102]
+        original = Path(record["path"])
+        assert 1.9 < float(join_parts.inspect_media(original)[0]) < 2.3
+        assert original.name == "合并测试_20261223.mkv"
+        monkeypatch.setattr(main, "pause", AsyncMock())
+        monkeypatch.setattr(main, "download", lambda *args: pytest.fail("重复下载"))
+        v = AsyncMock()
+        v.get_info.return_value = dict(
+            bvid="BVsample",
+            title="合并测试",
+            pubdate=1797984000,
+            pages=pages,
+            owner=dict(name="测试"),
+        )
+        monkeypatch.setattr(main.video, "Video", lambda **kw: v)
+        main.sql("insert into archives values('BVsample','sub',?)", (str(base),))
+        asyncio.run(main.process("BVsample", main.root, None, main.Config(), set()))
+        assert len(main.sql("select * from parts")) == 1
+        assert original.is_file()
+
+
+def test_schedule_and_refresh_settings(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    cron = main.trigger(main.Config())
+    base = datetime(2026, 12, 1, tzinfo=media.TZ)
+    prev = None
+    for i in range(12):
+        fire = cron.get_next_fire_time(prev, prev or base)
+        delta = fire - (base + timedelta(hours=i * 4))
+        assert 0 <= delta.total_seconds() <= 300
+        prev = fire
+    with TestClient(main.app) as c:
+        c.headers.update({"X-BiliCron": "1"})
+        for days in [-1, 91, 0, 7, 90]:
+            res = c.post("/config", json={"refresh_days": days, "jitter_seconds": 0})
+            assert res.is_success == (0 <= days <= 90)
+            if res.is_success:
+                assert c.get("/state").json()["config"]["refresh_days"] == days
+                assert main.scheduler.get_job("daily").next_run_time.minute == 0
+    monkeypatch.setattr(main, "sql", lambda *a: pytest.fail("0 天不应扫描弹幕任务"))
+    assert asyncio.run(main.refresh_recent(None, main.Config(refresh_days=0))) == 0
+
+
+@pytest.mark.parametrize("count,maximum", [(0, 0), (1, 1), (3, 1), (4, 2), (10, 2)])
+def test_adaptive_workers(count, maximum):
+    async def test():
+        batch = main.DownloadBatch()
+        active = peak = finished = 0
+
+        async def job():
+            nonlocal active, peak, finished
+            active += 1
+            peak = max(active, peak)
+            await asyncio.sleep(0.005)
+            active -= 1
+            finished += 1
+
+        batch.jobs = [(str(i), job) for i in range(count)]
+        await batch.execute()
+        assert peak == maximum and finished == count
+
+    asyncio.run(test())
+
+
+def test_cooldown_and_block(monkeypatch):
+    delays = []
+
+    async def mock_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(main.asyncio, "sleep", mock_sleep)
+
+    async def test():
+        batch = main.DownloadBatch()
+        await batch.before_download()
+        await batch.before_download()
+        assert 3 <= delays[0] <= 8 and 12 <= delays[1] <= 30 and 3 <= delays[2] <= 8
+
+        async def blocked():
+            raise RuntimeError("HTTP 412")
+
+        batch.jobs = [("1", blocked), ("2", lambda: pytest.fail("触发限制后仍下载"))]
+        with pytest.raises(RuntimeError, match="412"):
+            await batch.execute()
+
+    asyncio.run(test())
+
+
+def test_series_rules():
+    assert main.Config().series == ""
+    cfg = main.Config(
+        series="https://www.bilibili.com/bangumi/play/ep100367?from=test\nep100367\nss5786 | 猫咪日常 | 2"
+    )
+    assert cfg.series.splitlines() == ["ep100367 |  | 1", "ss5786 | 猫咪日常 | 2"]
+    for bad in ("https://other.example/ep1", "ss1|剧名|0", "ep1|剧名|-2"):
+        with pytest.raises(ValueError):
+            main.Config(series=bad)
+
+
+def test_episode_path():
+    path = main.episode_path("猫咪日常", 2, dict(title="3", long_title="新朋友"))
+    assert path.as_posix() == "番剧/猫咪日常/Season 2/S02E03-新朋友-猫咪日常"
+    path = main.episode_path("猫" * 100, 1, dict(title="123", long_title="猫" * 100))
+    assert len(path.name.encode()) < 240
+
+
+def test_free_only(monkeypatch):
+    class Show:
+        def __init__(self, **kw):
+            pass
+
+        async def get_episode_list(self):
+            return {
+                "main_section": {
+                    "episodes": [
+                        dict(title=str(i), badge=badge, status=2, id=i, cid=i, aid=i)
+                        for i, badge in enumerate(["", "会员", "限免"], 1)
+                    ]
+                }
+            }
+
+    monkeypatch.setattr(main.bangumi, "Bangumi", Show)
+    monkeypatch.setattr(main, "pause", AsyncMock())
+    process = AsyncMock()
+    monkeypatch.setattr(main, "process", process)
+    asyncio.run(main.series_jobs(main.Config(series="ss1|剧|2"), None, set(), None))
+    assert [x.kwargs["episode"][1]["id"] for x in process.await_args_list] == [1, 3]

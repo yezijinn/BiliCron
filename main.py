@@ -12,7 +12,9 @@ import sqlite3
 import tempfile
 import time
 from contextlib import asynccontextmanager, closing
-from datetime import date
+from contextvars import ContextVar
+from datetime import date, datetime
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Literal
@@ -21,13 +23,22 @@ from xml.etree import ElementTree
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from bilibili_api import Credential, hot, login_v2, rank, user, video
+from bilibili_api import Credential, aid2bvid, bangumi, hot, login_v2, rank, user, video
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from archive import BOARD_NAMES, flatten_singles, migrate_names, relocate, winners
+from archive import (
+    BOARD_NAMES,
+    available_base,
+    flatten_singles,
+    migrate_names,
+    migrate_titles,
+    relocate,
+    winners,
+)
+from join_parts import merge_short, xml_timeline
 from media import TZ, clean, convert, day, download, names
 
 data = Path("data")
@@ -65,10 +76,43 @@ class Rules(BaseModel):
     limit: int | None = Field(None, ge=0)
 
 
+def series_rule(line):
+    key, *fields = [x.strip() for x in line.split("|")]
+    match = re.fullmatch(
+        r"(?:https?://www\.bilibili\.com/bangumi/play/)?((?:ss|ep)[1-9]\d{0,11})/?(?:[?#].*)?",
+        key,
+    )
+    if (
+        not match
+        or len(fields) > 2
+        or (len(fields) == 2 and not re.fullmatch(r"[1-9]\d{0,2}", fields[1]))
+    ):
+        raise ValueError("番剧格式为 ep100367 或 ss5786 | 猫咪日常 | 1")
+    return (
+        match[1],
+        fields[0] if fields else "",
+        int(fields[1]) if len(fields) == 2 else 1,
+    )
+
+
 class Config(Rules):
+    series: str = Field("", max_length=8192)
+
+    @field_validator("series")
+    @classmethod
+    def normalize(cls, value):
+        rows = []
+        for line in value.splitlines():
+            if line.strip():
+                key, name, season = series_rule(line)
+                rows.append(f"{key} | {name} | {season}")
+        return "\n".join(dict.fromkeys(rows))
+
     path: str = "/downloads"
     limit: int = 10
-    cron: str = "0 9 * * *"
+    cron: str = "0 */4 * * *"
+    refresh_days: int = Field(7, ge=0, le=90)
+    jitter_seconds: int = Field(300, ge=0, le=1800)
     codec: Literal["HEVC", "AV1", "AVC"] = "HEVC"
     container: Literal["mp4", "mkv"] = "mkv"
     ass: bool = True
@@ -97,6 +141,9 @@ def boards():
 
 def migrate():
     columns = {r["name"] for r in sql("pragma table_info(parts)")}
+    for col in ("title", "part_title", "segments"):
+        if col not in columns:
+            sql(f"alter table parts add column {col} text not null default ''")
     for col in ("downloaded", "refreshed"):
         if col not in columns:
             sql(f"alter table parts add column {col} real")
@@ -130,7 +177,19 @@ def directory(s):
 
 def trigger(c):
     try:
-        return CronTrigger.from_crontab(c.cron, timezone=TZ)
+        cron = CronTrigger.from_crontab(c.cron, timezone=TZ)
+        now = datetime.now(TZ)
+        first = cron.get_next_fire_time(None, now)
+        if not first:
+            raise ValueError("无可用运行时间")
+        following = cron.get_next_fire_time(first, first)
+        # A delayed fire should not skip the next slot of a frequent custom rule.
+        cron.jitter = (
+            min(c.jitter_seconds, max(0, int((following - first).total_seconds()) - 1))
+            if following
+            else 0
+        )
+        return cron
     except Exception:
         raise HTTPException(400, "Cron 表达式无效，请填写五段")
 
@@ -142,11 +201,8 @@ async def lifespan(app):
     scheduler = AsyncIOScheduler(timezone=TZ)
     account_lock = asyncio.Lock()
     qr_sessions.clear()
-    if (
-        not os.environ.get("ADMIN_PASSWORD")
-        or os.environ["ADMIN_PASSWORD"] == "请换成自己的随机长密码"
-    ):
-        raise RuntimeError("请设置 ADMIN_PASSWORD")
+    if os.getenv("ADMIN_PASSWORD") == "请换成自己的随机长密码":
+        raise RuntimeError("请替换示例管理密码，或留空以关闭验证")
     for p in (data, logs, root):
         p.mkdir(exist_ok=True)
     h = RotatingFileHandler(
@@ -171,10 +227,26 @@ async def lifespan(app):
     if not get("compact_date"):
         migrate_names(data / "state.db", root)
         put("compact_date", True)
+    if not get("title_first"):
+        known = {
+            x["bvid"]: x["title"]
+            for items in get("snapshots", {}).values()
+            for x in items
+        }
+        migrate_titles(data / "state.db", root, known)
+        put("title_first", True)
     apply_layout(config().layout)
     scheduler.add_job(start, trigger(config()), id="daily", misfire_grace_time=3600)
     scheduler.start()
     log.info("服务启动")
+    if not get("short_parts_checked"):
+        pending = sql(
+            "select bvid from parts group by bvid having count(distinct page)>1"
+        )
+        if pending:
+            task = asyncio.create_task(upgrade_parts(pending))
+        else:
+            put("short_parts_checked", True)
     yield
     scheduler.shutdown(wait=False)
     if task and not task.done():
@@ -188,16 +260,18 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 
 @app.middleware("http")
 async def auth(req: Request, call):
-    expected = (
-        "Basic "
-        + base64.b64encode(("admin:" + os.environ["ADMIN_PASSWORD"]).encode()).decode()
-    )
-    if not secrets.compare_digest(
-        req.headers.get("authorization", "").encode(), expected.encode()
-    ):
-        return Response(
-            status_code=401, headers={"WWW-Authenticate": 'Basic realm="BiliCron"'}
-        )
+    password = os.getenv("ADMIN_PASSWORD", "")
+    if password:
+        expected = "Basic " + base64.b64encode(("admin:" + password).encode()).decode()
+        if not secrets.compare_digest(
+            req.headers.get("authorization", "").encode(), expected.encode()
+        ):
+            return Response(
+                status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="BiliCron", charset="UTF-8"'},
+            )
+    elif req.headers.get("sec-fetch-site") == "cross-site":
+        return Response(status_code=403)
     if req.method != "GET" and req.headers.get("x-bilicron") != "1":
         return Response(status_code=403)
     res = await call(req)
@@ -359,6 +433,13 @@ def busy():
     return task is not None and not task.done()
 
 
+def history():
+    rows = sql("select * from parts order by rowid desc limit 150")
+    for r in rows:
+        r["part_count"] = len(json.loads(r.pop("segments") or "[]")) or 1
+    return rows
+
+
 @app.get("/state")
 async def state():
     nxt = scheduler.get_job("daily").next_run_time
@@ -373,9 +454,9 @@ async def state():
         profile=get("profile", {}),
         subs=subscriptions(),
         running=busy(),
-        next=nxt.strftime("%m-%d %H:%M") if nxt else "-",
+        next=nxt.strftime("%m-%d %H:%M:%S") if nxt else "-",
         logs=lines,
-        parts=sql("select * from parts order by rowid desc limit 150"),
+        parts=history(),
         counts=sql(
             "select count(*) total,count(case when error not in ('','处理中') then 1 end) errors,count(case when error='处理中' then 1 end) pending from parts"
         )[0],
@@ -422,8 +503,69 @@ async def delete(uid: int):
     sql("delete from subs where uid=?", (uid,))
 
 
+active_batch = ContextVar("active_batch", default=None)
+
+
+class DownloadBatch:
+    """Queue one job per BV and pace network starts across both workers."""
+
+    def __init__(self):
+        self.jobs = []
+        self.reserved = set()
+        self.stop = False
+        self.access = asyncio.Lock()
+        self.launch = asyncio.Lock()
+        self.started = False
+
+    async def before_download(self):
+        async with self.launch:
+            if self.started:
+                seconds = random.uniform(12, 30)
+                log.info("下一次下载前冷却 %.1f 秒", seconds)
+                await asyncio.sleep(seconds)
+            await pause()
+            if self.stop:
+                raise RuntimeError("412")
+            self.started = True
+
+    async def execute(self):
+        count = len(self.jobs)
+        workers = 2 if count > 3 else min(count, 1)
+        log.info("待下载 %d 条投稿，同时最多 %d 条", count, workers)
+        jobs = iter(self.jobs)
+
+        async def worker():
+            for bv, job in jobs:
+                if self.stop:
+                    return
+                try:
+                    await job()
+                except Exception as e:
+                    log.error("%s 下载失败 %s", bv, reason(e))
+                    if "风控" in reason(e):
+                        self.stop = True
+                        return
+
+        token = active_batch.set(self)
+        try:
+            await asyncio.gather(*(worker() for _ in range(workers)))
+        finally:
+            active_batch.reset(token)
+        if self.stop:
+            raise RuntimeError("412")
+
+
 async def pause():
-    await asyncio.sleep(random.uniform(3, 8))
+    batch = active_batch.get()
+    if batch is None:
+        await asyncio.sleep(random.uniform(3, 8))
+        return
+    async with batch.access:
+        if batch.stop:
+            raise RuntimeError("412")
+        await asyncio.sleep(random.uniform(3, 8))
+        if batch.stop:
+            raise RuntimeError("412")
 
 
 async def follows(c):
@@ -510,16 +652,22 @@ async def part(v, info, p, target, cfg, archive=None):
     bv, cid, n = info["bvid"], p["cid"], p["page"]
     folder, stem = names(info, p)
     folder = archive or target / folder
-    if len(info["pages"]) == 1 and cfg.layout == "flat":
+    if len(info["pages"]) == 1:
         stem = folder.name
-        folder = folder.parent
+        if cfg.layout == "flat" or info.get("episode_id"):
+            folder = folder.parent
     movie = folder / (stem + "." + cfg.container)
     errors = []
     key = (bv, cid, n)
     prev = sql("select * from parts where cid=? order by video desc", (cid,))
     # Preserve a previous cut when an uploader replaces the video under the same title.
     if sql("select 1 from parts where path=? and cid<>?", (str(movie), cid)):
-        movie = movie.with_name(movie.stem + f"_cid{cid}" + movie.suffix)
+        name, stamp = (
+            movie.stem.rsplit("_", 1)
+            if not info.get("episode_id")
+            else (movie.stem, "修订")
+        )
+        movie = movie.with_name(f"{name}_cid{cid}_{stamp}{movie.suffix}")
     if prev:
         old = Path(prev[0]["path"])
         if old.resolve().is_relative_to(root) and exists(old):
@@ -539,12 +687,16 @@ async def part(v, info, p, target, cfg, archive=None):
     )
     refreshed = prev[0]["refreshed"] if prev and downloaded else None
 
+    segments = prev[0]["segments"] if prev and exists(movie) else ""
+    title = info["title"]
+    part_title = p["part"] if len(info["pages"]) > 1 else ""
+
     def record(err):
         nonlocal downloaded
         if exists(movie) and not downloaded:
             downloaded = movie.stat().st_mtime
         sql(
-            "insert or replace into parts(bvid,cid,page,path,video,xml,ass,cover,error,downloaded,refreshed) values(?,?,?,?,?,?,?,?,?,?,?)",
+            "insert or replace into parts(bvid,cid,page,path,video,xml,ass,cover,error,downloaded,refreshed,title,part_title,segments) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 *key,
                 str(movie),
@@ -552,6 +704,9 @@ async def part(v, info, p, target, cfg, archive=None):
                 err,
                 downloaded,
                 refreshed,
+                title,
+                part_title,
+                segments,
             ),
         )
 
@@ -563,6 +718,14 @@ async def part(v, info, p, target, cfg, archive=None):
             exists(f) for f, on in zip(paths, [True, True, cfg.ass, cfg.cover]) if on
         )
     ):
+        if key[0] == bv and (title, part_title) != (
+            prev[0]["title"],
+            prev[0]["part_title"],
+        ):
+            sql(
+                "update parts set title=?,part_title=? where bvid=? and cid=? and page=?",
+                (title, part_title, *key),
+            )
         return
     log.info("%s P%02d · %s", bv, n, stem)
     stage = "建目录"
@@ -581,18 +744,27 @@ async def part(v, info, p, target, cfg, archive=None):
                     existing = next(
                         (
                             x
-                            for x in folder.glob("P*.jpg")
+                            for x in folder.glob("*.jpg")
                             if not x.is_symlink() and exists(x)
                         ),
                         None,
                     )
-                if f != ass and not existing:
+                if f == movie and active_batch.get() is not None:
+                    await active_batch.get().before_download()
+                elif f != ass and not existing:
                     await pause()
                 if f == movie:
-                    await asyncio.to_thread(download, bv, n, movie, cookies, cfg.codec)
+                    extra = (
+                        (info["episode_id"], info["duration"])
+                        if info.get("episode_id")
+                        else ()
+                    )
+                    await asyncio.to_thread(
+                        download, bv, n, movie, cookies, cfg.codec, *extra
+                    )
                     record("处理中")
                 elif f == xml:
-                    await fetch_xml(v, cid, xml, False)
+                    await fetch_xml(v, cid, xml, bool(segments and cfg.ass), segments)
                 elif f == ass:
                     if exists(xml):
                         await asyncio.to_thread(convert, xml, ass)
@@ -609,6 +781,8 @@ async def part(v, info, p, target, cfg, archive=None):
                 errors.append(stage + " " + reason(e))
                 if "风控" in errors[-1]:
                     stop = True
+                    if active_batch.get() is not None:
+                        active_batch.get().stop = True
                     break
     except Exception as e:
         errors.append(stage + " " + reason(e))
@@ -618,8 +792,17 @@ async def part(v, info, p, target, cfg, archive=None):
         raise RuntimeError("412")
 
 
-async def fetch_xml(v, cid, xml, make_ass):
-    raw = await v.get_danmaku_xml(cid=cid)
+async def fetch_xml(v, cid, xml, make_ass, segments=""):
+    if segments:
+        manifest = json.loads(segments)
+        sources = []
+        for item in manifest:
+            if sources:
+                await pause()
+            sources.append(await v.get_danmaku_xml(cid=item["cid"]))
+        raw = xml_timeline(sources, manifest).decode()
+    else:
+        raw = await v.get_danmaku_xml(cid=cid)
     tree = ElementTree.fromstring(raw)
     if tree.tag != "i" or tree.findtext("chatid", str(cid)) != str(cid):
         raise ValueError("XML 或 CID 不匹配")
@@ -643,14 +826,15 @@ async def fetch_xml(v, cid, xml, make_ass):
             f.unlink(missing_ok=True)
 
 
-WINDOW = 7 * 86400
-
-
 async def refresh_recent(c, cfg):
+    window = cfg.refresh_days * 86400
+    if not window:
+        log.info("弹幕仅首次下载，不进行定期更新")
+        return 0
     now = time.time()
     rows = sql(
         "select rowid,* from parts where video=1 and downloaded>? and downloaded<=? order by downloaded",
-        (now - WINDOW, now),
+        (now - window, now),
     )
     count = 0
     for r in rows:
@@ -659,10 +843,12 @@ async def refresh_recent(c, cfg):
             continue
         try:
             await pause()
-            if time.time() - r["downloaded"] >= WINDOW:
+            if time.time() - r["downloaded"] >= window:
                 continue
             v = video.Video(bvid=r["bvid"], credential=c)
-            await fetch_xml(v, r["cid"], path.with_suffix(".xml"), cfg.ass)
+            await fetch_xml(
+                v, r["cid"], path.with_suffix(".xml"), cfg.ass, r["segments"]
+            )
             sql(
                 "update parts set xml=1,ass=?,refreshed=? where rowid=?",
                 (int(exists(path.with_suffix(".ass"))), time.time(), r["rowid"]),
@@ -672,7 +858,7 @@ async def refresh_recent(c, cfg):
             log.error("弹幕刷新失败 %s P%s · %s", r["bvid"], r["page"], reason(e))
             if "风控" in reason(e):
                 raise
-    log.info("7 天内弹幕更新完成，共 %d 个分 P", count)
+    log.info("%d 天内弹幕更新完成，共 %d 条视频", cfg.refresh_days, count)
     return count
 
 
@@ -732,7 +918,115 @@ async def collect_boards(b):
     return snapshots
 
 
-async def process(bv, target, c, cfg, seen, uid=None, source="sub"):
+async def try_merge(base, bv, pages, cfg):
+    try:
+        result = await asyncio.to_thread(
+            merge_short, data / "state.db", root, base, bv, pages, cfg
+        )
+        log.info("%s · %s", bv, result)
+        return result.startswith(("已无损", "总时长"))
+    except Exception as e:
+        log.error("%s 无损合并未通过，保留原分 P · %s", bv, reason(e))
+        return False
+
+
+async def upgrade_parts(pending):
+    c = cred()
+    success = True
+    for item in pending:
+        bv = item["bvid"]
+        try:
+            base = Path(
+                sql("select folder from archives where bvid=?", (bv,))[0]["folder"]
+            )
+            await pause()
+            info = await video.Video(bvid=bv, credential=c).get_info()
+            pages = info["pages"]
+            success = await try_merge(base, bv, pages, config()) and success
+        except Exception as e:
+            success = False
+            log.error("%s 旧分 P 检查失败 %s", bv, reason(e))
+            if "风控" in reason(e):
+                break
+    if success:
+        put("short_parts_checked", True)
+    log.info("已有多 P 视频检查结束")
+
+
+async def download_post(v, info, target, cfg, archive):
+    for page in info["pages"]:
+        await part(v, info, page, target, cfg, archive)
+    if len(info["pages"]) > 1:
+        await try_merge(archive, info["bvid"], info["pages"], cfg)
+
+
+def missing_media(pages):
+    missing = set()
+    for p in pages:
+        records = sql("select path from parts where cid=?", (p["cid"],))
+        if not any(exists(Path(r["path"])) for r in records):
+            missing.add(p["cid"])
+    return missing
+
+
+def episode_path(show, season, e):
+    show = clean(show)
+    title = clean(e.get("long_title") or "第" + str(e["title"]) + "集")
+    title = (
+        title.encode()[: 220 - len(show.encode())].decode(errors="ignore").rstrip(" .")
+    )
+    return (
+        Path("番剧")
+        / show
+        / f"Season {season}"
+        / f"S{season:02}E{int(e['title']):02}-{title}-{show}"
+    )
+
+
+async def series_jobs(cfg, c, seen, batch):
+    for line in cfg.series.splitlines():
+        key, name, season = series_rule(line)
+        try:
+            await pause()
+            single = key.startswith("ep")
+            num = int(key[2:])
+            b = bangumi.Bangumi(**({"epid": num} if single else {"ssid": num}))
+            await pause()
+            eps = (await b.get_episode_list())["main_section"]["episodes"]
+            if not name:
+                name = (await b.get_raw())[0]["title"]
+            count = 0
+            for e in eps:
+                if single and e["id"] != num:
+                    continue
+                if (
+                    e.get("status") != 2
+                    or e.get("badge") not in ("", "限免")
+                    or not re.fullmatch(r"[0-9]{1,5}", str(e["title"]))
+                    or not e.get("cid")
+                ):
+                    continue
+                count += 1
+                await process(
+                    aid2bvid(e["aid"]),
+                    directory(cfg.path),
+                    c,
+                    cfg,
+                    seen,
+                    source="series",
+                    batch=batch,
+                    episode=(episode_path(name, season, e), e),
+                )
+            log.info("番剧 %s 可用免费正片 %d 集", key, count)
+        except Exception as ex:
+            log.error("番剧 %s 检查失败 %s", key, reason(ex))
+            if "风控" in reason(ex):
+                raise
+
+
+async def process(
+    bv, target, c, cfg, seen, uid=None, source="sub", batch=None, episode=None
+):
     if bv in seen:
         return
     seen.add(bv)
@@ -742,8 +1036,22 @@ async def process(bv, target, c, cfg, seen, uid=None, source="sub"):
         info = await v.get_info()
         if not info["pages"]:
             raise ValueError("缺少分 P")
-        rel = names(info, info["pages"][0])[0]
-        parent = target / (BOARD_NAMES[source] if source != "sub" else rel.parent)
+        if episode:
+            rel, e = episode
+            if e["cid"] not in [p["cid"] for p in info["pages"]] or not info.get(
+                "duration"
+            ):
+                raise ValueError("剧集信息不匹配")
+            info.update(
+                episode_id=e["id"],
+                title=rel.name,
+                pages=[dict(cid=e["cid"], part=rel.name, page=1)],
+                pic=e["cover"],
+            )
+            parent = target / rel.parent
+        else:
+            rel = names(info, info["pages"][0])[0]
+            parent = target / (BOARD_NAMES[source] if source != "sub" else rel.parent)
         if uid:
             # Keep existing co-author folders, avoid spawning new ones for collaborations.
             current = sql("select name from subs where uid=?", (uid,))
@@ -758,12 +1066,31 @@ async def process(bv, target, c, cfg, seen, uid=None, source="sub"):
             relocate, data / "state.db", root, bv, source, parent
         )
         if archive is None:
-            archive = parent / rel.name
+            with closing(sqlite3.connect(data / "state.db")) as db:
+                archive = available_base(db, parent / rel.name)
             if not archive.resolve().is_relative_to(root):
                 raise ValueError("非法归档路径")
             sql("insert into archives values(?,?,?)", (bv, source, str(archive)))
-        for p in info["pages"]:
-            await part(v, info, p, target, cfg, archive)
+        pages = info["pages"]
+        combined = sql(
+            "select path,segments from parts where bvid=? and segments!=''", (bv,)
+        )
+        if combined and exists(Path(combined[0]["path"])):
+            stored = json.loads(combined[0]["segments"])
+            if [x["cid"] for x in stored] != [x["cid"] for x in pages]:
+                log.warning("%s 分 P 列表变更，已保留原合并视频，请核对", bv)
+                return
+            await part(v, {**info, "pages": pages[:1]}, pages[0], target, cfg, archive)
+            return
+        job = partial(download_post, v, info, target, cfg, archive)
+        missing = missing_media(pages) if batch is not None else set()
+        if not missing:
+            await job()
+        elif not missing.intersection(batch.reserved):
+            batch.reserved.update(missing)
+            batch.jobs.append((bv, job))
+        else:
+            log.info("%s 已有相同 CID 排队，跳过重复下载", bv)
     except Exception as e:
         log.error("%s 处理失败 %s", bv, reason(e))
         if "风控" in reason(e):
@@ -789,6 +1116,7 @@ async def run(sync_only, resume=False):
         if not resume:
             await refresh_recent(c, cfg)
         seen = set()
+        batch = DownloadBatch()
         completed = {}
         if resume:
             # Only skip intact single-page files from this interrupted batch.
@@ -819,7 +1147,7 @@ async def run(sync_only, resume=False):
                     if completed.get(x["bvid"]) == "sub":
                         seen.add(x["bvid"])
                         continue
-                    await process(x["bvid"], target, c, cfg, seen, uid)
+                    await process(x["bvid"], target, c, cfg, seen, uid, batch=batch)
             except Exception as e:
                 log.error("UID %s 检查失败 %s", uid, reason(e))
                 if "风控" in reason(e):
@@ -834,7 +1162,11 @@ async def run(sync_only, resume=False):
             if completed.get(bv) == source:
                 seen.add(bv)
                 continue
-            await process(bv, directory(cfg.path), c, cfg, seen, source=source)
+            await process(
+                bv, directory(cfg.path), c, cfg, seen, source=source, batch=batch
+            )
+        await series_jobs(cfg, c, seen, batch)
+        await batch.execute()
         log.info("本次共检查 %d 个不同 BV", len(seen))
     except Exception as e:
         log.error("任务提前结束 %s", reason(e))

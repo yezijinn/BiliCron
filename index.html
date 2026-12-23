@@ -320,6 +320,20 @@
         overflow: hidden;
       }
     }
+    #parts td:nth-child(2) {
+      min-width: 240px;
+      max-width: 380px;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.55;
+    }
+    #parts td:first-child {
+      white-space: normal;
+      min-width: 155px;
+      max-width: 180px;
+      font-size: 12px;
+      color: var(--light);
+    }
   </style>
   <header>
     <div class="bar">
@@ -349,7 +363,7 @@
       <div><small>下次运行 · 上海时间</small><strong id="next">—</strong></div>
       <div><small>启用 UP 主 / 全部</small><strong id="enabled">—</strong></div>
       <div>
-        <small>已完成 / 待重试分 P</small><strong id="counts">—</strong>
+        <small>已完成 / 待重试视频</small><strong id="counts">—</strong>
       </div>
     </div>
     <nav>
@@ -392,8 +406,7 @@
           </div>
           <small
             >按原始名次选取，去重优先级为 UP 主订阅 ＞ 全站排行榜 ＞ 每周必看 ＞
-            综合热门。榜单按榜名归档。下载后 7
-            天内，每次运行自动更新外挂弹幕。</small
+            综合热门。榜单按榜名归档。弹幕更新天数可在下载设置中修改。</small
           >
         </form>
         <details style="margin-top: 12px">
@@ -448,12 +461,13 @@
     </section>
     <section hidden>
       <article>
-        <h2>最近 150 条分 P 记录</h2>
+        <h2>最近 150 条下载记录</h2>
         <div class="scroll">
           <table>
             <thead>
               <tr>
                 <th>视频 / 分 P</th>
+                <th>视频标题</th>
                 <th>文件</th>
                 <th>状态</th>
                 <th>下载时间</th>
@@ -470,9 +484,46 @@
       <article>
         <h2>全局下载设置</h2>
         <form id="cfg">
+          <label class="wide"
+            >免费番剧 · 每行一条<textarea
+              name="series"
+              rows="3"
+              placeholder="ep100367 | 猫咪日常 | 1"
+            ></textarea
+            ><small
+              >单集填 ep 号，整季填 ss 号，也可粘贴番剧播放链接。用 |
+              分隔剧名与季号，省略时采用站内名称和第 1
+              季。整季会下载全部可用免费正片，不受投稿条数限制。清空并保存可停用。</small
+            ></label
+          >
           <div class="grid">
             <label>下载目录<input name="path" required /></label
             ><label>五段 Cron · 周一为 0<input name="cron" required /></label>
+            <label
+              >定时随机延后上限（秒）<input
+                type="number"
+                name="jitter_seconds"
+                min="0"
+                max="1800"
+                required
+              /><small
+                >默认 0–300 秒，填 0 准点执行。手动运行不受影响。</small
+              ></label
+            >
+            <label
+              >弹幕更新天数（0–90）<input
+                type="number"
+                name="refresh_days"
+                min="0"
+                max="90"
+                step="1"
+                required
+              /><small>默认 7 天。填 0 仅在下载视频时获取弹幕。</small></label
+            >
+            <small class="wide"
+              >默认北京时间 0、4、8、12、16、20 点检查。1–3 条串行，4
+              条及以上最多同时下载 2 条。</small
+            >
             <label
               >仅下载此日期之后的投稿<input name="after" type="date" /></label
             ><label
@@ -497,11 +548,14 @@
             >
             <label class="wide"
               >目录结构<select name="layout">
-                <option value="flat">单 P 平铺，多 P 独立目录（默认）</option>
+                <option value="flat">
+                  单视频平铺，未合并的多 P 独立目录（默认）
+                </option>
                 <option value="nested">每条视频独立目录</option>
               </select>
               <small
-                >保存后同步整理已有文件。任务运行中更改，将在本轮结束后整理。</small
+                >多 P 总时长不足 60
+                分钟时自动无损合并。保存后同步整理已有文件。任务运行中更改，将在本轮结束后整理。</small
               >
               <span class="green" id="layoutState"></span
             ></label>
@@ -552,7 +606,9 @@
       </div>
       <pre id="log"></pre>
     </article>
-    <footer>BiliCron　/　Asia/Shanghai　·　任务间隔 3–8 秒</footer>
+    <footer>
+      BiliCron　/　Asia/Shanghai　·　请求间隔 3–8 秒　·　下载冷却 12–30 秒
+    </footer>
   </main>
   <dialog id="dlg">
     <form id="sub">
@@ -747,7 +803,10 @@
       $("parts").replaceChildren();
       for (let p of state.parts)
         row("parts", [
-          p.bvid + " P" + p.page + " · CID " + p.cid,
+          p.part_count > 1
+            ? p.bvid + " · 已合并 " + p.part_count + " P"
+            : p.bvid + " P" + p.page + " · CID " + p.cid,
+          p.part_title ? p.title + " · " + p.part_title : p.title || "—",
           ["video", "xml", "ass", "cover"].filter((k) => p[k]).join(" / "),
           p.error || "完成",
           stamp(p.downloaded),
