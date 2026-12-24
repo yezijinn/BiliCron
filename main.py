@@ -368,7 +368,14 @@ async def lifespan(app):
     h.close()
 
 
-app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+versionCode = 20261224
+app = FastAPI(
+    version=str(versionCode),
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 
 @app.middleware("http")
