@@ -872,6 +872,19 @@
         <label class="wide"
           ><input type="checkbox" name="clear_date" />忽略日期限制</label
         >
+        <label><input type="checkbox" name="auto_clean" />自动清理旧投稿</label>
+        <label
+          >仅保留最新 N 条<input
+            type="number"
+            name="keep"
+            min="1"
+            max="100000"
+            required
+        /></label>
+        <small class="wide pink" id="keepHint"
+          >按投稿时间排序。检查成功后永久删除超出的完整投稿及附件，多 P
+          算一条。最多检查前 N 条。已删视频停止更新弹幕并阻止重下。</small
+        >
       </div>
       <div class="row">
         <button type="button" id="remove" class="pink">删除订阅</button
@@ -1160,7 +1173,8 @@
           (s.name || "昵称未同步") + " · " + s.uid,
           s.source === "manual" ? "手动" : "关注",
           s.clear_date ? "不限" : s.after || state.config.after || "不限",
-          (s.limit ?? state.config.limit) || "不限",
+          ((s.limit ?? state.config.limit) || "不限") +
+            (s.auto_clean ? " · 保留 " + s.keep : ""),
           s.path || state.config.path,
           btn,
         ]);
@@ -1323,7 +1337,12 @@
         ? ""
         : "保存后立即读取昵称并检查已启用的投稿";
       $("problem").textContent = "";
-      fill($("sub"), s || { enabled: true });
+      fill($("sub"), { keep: 10, ...(s || { enabled: true }) });
+      const { auto_clean, keep } = $("sub").elements;
+      auto_clean.onchange = () => {
+        keep.disabled = $("keepHint").hidden = !auto_clean.checked;
+      };
+      auto_clean.onchange();
       $("sub").elements.uid.readOnly = !!s;
       $("remove").hidden = !s || s.source === "follow";
       $("remove").onclick = async () => {
@@ -1338,9 +1357,25 @@
     $("sub").onsubmit = async (e) => {
       e.preventDefault();
       try {
+        const data = read(e.target);
+        if (data.auto_clean) {
+          const plan = await api("sub/preview", { ...data, enabled: true });
+          if (
+            !confirm(
+              "启用订阅后，每次检查成功仅保留最新 " +
+                data.keep +
+                " 条。超出的文件将永久删除，无法撤销。\n当前预计删除 " +
+                plan.count +
+                " 条（最多列出 5 条），实际以执行时为准。\n" +
+                plan.titles.join("\n") +
+                "\n确认保存？",
+            )
+          )
+            return;
+        } else if (!data.keep) data.keep = 10;
         const result = await api(
           e.target.elements.uid.readOnly ? "sub" : "sub?added=true",
-          read(e.target),
+          data,
         );
         notify(result.message);
         $("dlg").close();

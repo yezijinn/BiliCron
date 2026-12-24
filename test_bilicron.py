@@ -1337,3 +1337,69 @@ def test_publication_time(tmp_path, monkeypatch):
         main.sql("update archives set source='series'")
         assert migrate_time(db, main.root, "B", ts + 60) is None
         assert dest.stat().st_mtime == ts
+
+
+def test_retention(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    with TestClient(main.app) as client:
+        client.headers.update({"X-BiliCron": "1"})
+        for i, (source, uid, stamp) in enumerate(
+            [
+                ("sub", 1, 101),
+                ("sub", 1, 100),
+                ("sub", 1, 102),
+                ("series", 1, 99),
+                ("sub", 2, 98),
+                ("favorite", 1, 97),
+                ("sub", 1, 0),
+            ]
+        ):
+            bv = f"BV{i}"
+            main.put("owner:" + bv, uid)
+            main.put("published:" + bv, stamp)
+            main.sql(
+                "insert into archives values(?,?,?)", (bv, source, str(main.root / bv))
+            )
+            pages = 2 if i == 1 else 1
+            main.put("pages:" + bv, pages + int(i == 2))
+            for page in range(pages):
+                path = main.root / f"{bv}-{page}.mkv"
+                for ext in (".mkv", ".xml", ".ass", ".jpg"):
+                    path.with_suffix(ext).write_bytes(b"test")
+                main.sql(
+                    "insert into parts(bvid,cid,page,path,title,video,xml,ass,cover,error,downloaded) values(?,?,?,?,?,1,1,1,1,'',?)",
+                    (
+                        bv,
+                        page + 1,
+                        page + 1,
+                        str(path),
+                        bv,
+                        time.time() if i == 1 else 0,
+                    ),
+                )
+        rule = dict(uid=1, limit=1)
+        assert client.post("/sub", json=rule).is_success
+        main.apply_retention(main.subscriptions())
+        assert len(list(main.root.glob("*.mkv"))) == 8
+        rule.update(auto_clean=True, keep=1)
+        assert client.post("/sub", json=dict(rule, keep=0)).status_code == 422
+        assert client.post("/sub/preview", json=rule).json() == dict(
+            count=1, titles=["BV1"]
+        )
+        assert client.post("/sub", json=rule).is_success
+        checked = main.subscriptions()
+        assert client.post("/sub", json=dict(rule, enabled=False)).is_success
+        main.apply_retention(checked)
+        assert not main.blocked("BV1")
+        assert client.post("/sub", json=rule).is_success
+        main.apply_retention(main.subscriptions())
+        assert main.blocked("BV1")
+        assert not list(main.root.glob("BV1-*"))
+        assert len(list(main.root.glob("*.mkv"))) == 6
+        assert not main.sql("select * from parts where bvid='BV1'")
+        assert not main.sql("select * from archives where bvid='BV1'")
+        assert asyncio.run(main.refresh_recent(None, main.Config())) == 0

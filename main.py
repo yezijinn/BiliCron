@@ -205,6 +205,9 @@ def denied(info):
 
 
 class Sub(Rules):
+    auto_clean: bool = False
+    keep: int = Field(10, ge=1, le=100000)
+
     @field_validator("uid", mode="before")
     @classmethod
     def normalize_uid(cls, value):
@@ -1638,9 +1641,7 @@ async def run(sync_only, resume=False, manual=False, only_uid=None):
             for r in sources
             if (not only_uid or r["uid"] == only_uid) and not blocked("", r["uid"])
         ]
-        if not resume and not manual and not only_uid:
-            progress = "正在更新弹幕"
-            await refresh_recent(c, cfg)
+        checked = []
         seen = set()
         batch = DownloadBatch()
         completed = {}
@@ -1676,6 +1677,8 @@ async def run(sync_only, resume=False, manual=False, only_uid=None):
                 u = user.User(uid, credential=c)
                 after = None if s["clear_date"] else s["after"] or cfg.after
                 limit = cfg.limit if s["limit"] is None else s["limit"]
+                if s.get("auto_clean"):
+                    limit = min(limit or s["keep"], s["keep"])
                 target = directory(s["path"] or cfg.path)
                 async for x in posts(u, after, limit):
                     if blocked(x["bvid"], uid, x.get("title")):
@@ -1687,6 +1690,7 @@ async def run(sync_only, resume=False, manual=False, only_uid=None):
                     if manual and len(batch.jobs) >= 4:
                         await flush()
                         progress = label
+                checked.append(s)
             except Exception as e:
                 log.error("UID %s 检查失败 %s", uid, reason(e))
                 if "风控" in reason(e):
@@ -1695,6 +1699,7 @@ async def run(sync_only, resume=False, manual=False, only_uid=None):
             await flush()
         if only_uid:
             await flush()
+            apply_retention(checked)
             return
         if social().favorite or social().like:
             try:
@@ -1709,7 +1714,8 @@ async def run(sync_only, resume=False, manual=False, only_uid=None):
         await series_jobs(cfg, c, seen, batch)
         await flush()
         finish_social(batch)
-        if manual:
+        if not resume:
+            apply_retention(checked)
             progress = "正在更新旧视频弹幕"
             await refresh_recent(c, cfg, started)
         log.info("本次共检查 %d 个不同 BV", len(seen))
@@ -2246,6 +2252,10 @@ async def delete_resources(req: Request, body: CleanupConfirm):
     if await asyncio.to_thread(cleanup_files, selection) != (files, titles):
         raise HTTPException(409, "文件已变化，请重新预览")
     guard_cleanup(req)
+    return erase_files(selection, files, titles)
+
+
+def erase_files(selection, files, titles):
     staged = {}
     removed = get("removed", {})
     warnings = get("warnings", {})
@@ -2323,3 +2333,66 @@ async def allow_again(req: Request, bv: str):
     removed = get("removed", {})
     removed.pop(bv, None)
     put("removed", removed)
+
+
+def retention_candidates(rule, groups):
+    if not rule.enabled or not rule.auto_clean or blocked("", rule.uid):
+        return []
+    rows = sql(
+        """select a.bvid from archives a
+                join kv o on o.key='owner:'||a.bvid
+                join kv p on p.key='published:'||a.bvid
+                where a.source='sub' and o.value=? and cast(p.value as integer)>0
+                and not exists(select 1 from parts x where x.bvid=a.bvid and x.video is not 1)
+                order by cast(p.value as integer) desc,a.bvid""",
+        (str(rule.uid),),
+    )
+    valid = []
+    for row in rows:
+        bv = row["bvid"]
+        g = groups.get(bv)
+        if g and not g["unsafe"] and not g["missing"] and complete(bv):
+            valid.append(bv)
+    return valid[rule.keep :]
+
+
+@app.post("/sub/preview")
+async def preview_retention(rule: Sub):
+    groups = await asyncio.to_thread(inventory)
+    ids = retention_candidates(rule, groups)
+    return dict(count=len(ids), titles=[groups[b]["title"] for b in ids[:5]])
+
+
+def apply_retention(checked):
+    active = [s for s in checked if s.get("auto_clean") and s.get("enabled")]
+    if not active or quick_tasks:
+        return
+    try:
+        current = subscriptions()
+        groups = inventory()
+        for s in active:
+            if not any(
+                Sub.model_validate(r) == Sub.model_validate(s)
+                for r in current
+                if r["uid"] == s["uid"]
+            ):
+                continue
+            ids = retention_candidates(Sub.model_validate(s), groups)[:1000]
+            if not ids:
+                continue
+            selection = Selection(ids=ids, mode="all")
+            files, titles = cleanup_files(selection)
+            expected = {k: v for b in ids for k, v in groups[b]["files"].items()}
+            if files != expected:
+                log.warning("UID %s 文件变化，跳过自动清理", s["uid"])
+                continue
+            result = erase_files(selection, files, titles)
+            log.info(
+                "UID %s 自动清理 %d 条投稿 %s，残留 %d 个文件",
+                s["uid"],
+                len(ids),
+                ",".join(ids),
+                len(result["failed"]),
+            )
+    except Exception as ex:
+        log.error("自动清理中止 %s", reason(ex))
