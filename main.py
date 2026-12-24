@@ -144,6 +144,7 @@ class Config(Rules):
     codec: Literal["HEVC", "AV1", "AVC"] = "HEVC"
     container: Literal["mp4", "mkv"] = "mkv"
     ass: bool = True
+    merge_comments: Literal["off", "exact", "similar"] = "similar"
     cover: bool = True
     sync: bool = False
     layout: Literal["flat", "nested"] = "flat"
@@ -931,10 +932,17 @@ async def part(v, info, p, target, cfg, archive=None):
                         )
                     record("处理中")
                 elif f == xml:
-                    await fetch_xml(v, cid, xml, bool(segments and cfg.ass), segments)
+                    await fetch_xml(
+                        v,
+                        cid,
+                        xml,
+                        bool(segments and cfg.ass),
+                        segments,
+                        cfg.merge_comments,
+                    )
                 elif f == ass:
                     if exists(xml):
-                        await asyncio.to_thread(convert, xml, ass)
+                        await asyncio.to_thread(convert, xml, ass, cfg.merge_comments)
                 else:
                     if existing:
                         tmp = jpg.with_suffix(".jpg.tmp")
@@ -973,7 +981,7 @@ async def part(v, info, p, target, cfg, archive=None):
         raise RuntimeError("412")
 
 
-async def fetch_xml(v, cid, xml, make_ass, segments=""):
+async def fetch_xml(v, cid, xml, make_ass, segments="", mode="similar"):
     if segments:
         manifest = json.loads(segments)
         sources = []
@@ -996,7 +1004,7 @@ async def fetch_xml(v, cid, xml, make_ass, segments=""):
     try:
         src.write_bytes(raw.encode())
         if make_ass:
-            await asyncio.to_thread(convert, src, sub)
+            await asyncio.to_thread(convert, src, sub, mode)
             if not exists(sub):
                 raise ValueError("ASS")
         src.replace(xml)
@@ -1030,7 +1038,12 @@ async def refresh_recent(c, cfg, before=None):
                 continue
             v = video.Video(bvid=r["bvid"], credential=c)
             await fetch_xml(
-                v, r["cid"], path.with_suffix(".xml"), cfg.ass, r["segments"]
+                v,
+                r["cid"],
+                path.with_suffix(".xml"),
+                cfg.ass,
+                r["segments"],
+                cfg.merge_comments,
             )
             stamp_media(path, get("published:" + r["bvid"]))
             sql(

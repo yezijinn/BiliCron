@@ -6,8 +6,14 @@ import re
 import secrets
 import struct
 import subprocess
+import unicodedata
+from collections import defaultdict, deque
 from datetime import datetime
+from decimal import Decimal
+from difflib import SequenceMatcher
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
 from bilibili_api.ass import _export_ass_from_xml
@@ -43,10 +49,74 @@ def names(info, p):
     )
 
 
-def convert(src, dst):
-    tmp = str(dst) + ".tmp"
-    _export_ass_from_xml(str(src), tmp, (1920, 1080), "Microsoft YaHei", 40, 0.85, 8, 5)
-    Path(tmp).replace(dst)
+def comment_key(text):
+    key = unicodedata.normalize("NFKC", text).casefold()
+    key = re.sub(r"\s+|[!?,。．，、~…！？]+$", "", key.strip())
+    return re.sub(r"([哈啊哦嘿呜嘻])\1{2,}", r"\1\1", key) or text
+
+
+def fold_comments(tree, mode):
+    # Work on a temporary rendering copy. Keep metadata and advanced modes intact.
+    root = tree.getroot()
+    groups = defaultdict(deque)
+    counts = {}
+    dropped = set()
+    timed = []
+    for node in root.findall("d"):
+        fields = node.get("p", "").split(",")
+        if (
+            len(fields) < 2
+            or fields[1] not in ("1", "2", "3", "4", "5", "6")
+            or not node.text
+        ):
+            continue
+        if not re.fullmatch(r"\d+(?:\.\d+)?", fields[0]):
+            continue
+        timed.append((Decimal(fields[0]), node))
+    for at, node in sorted(timed, key=lambda pair: pair[0]):
+        key = comment_key(node.text) if mode == "similar" else node.text
+        fuzzy = mode == "similar" and 10 <= len(key) <= 200
+        bucket = (
+            (key[:2], tuple(re.findall(r"\d+|[不没无非否未别勿莫错真假]", key)))
+            if fuzzy
+            else key
+        )
+        candidates = groups[bucket]
+        while candidates and at - candidates[0][0] > 60:
+            candidates.popleft()
+        best = None
+        score = 0.90
+        for _, prev, first in candidates:
+            if prev == key:
+                best = first
+                break
+            if fuzzy and abs(len(prev) - len(key)) <= 2:
+                ratio = SequenceMatcher(None, prev, key, autojunk=False).ratio()
+                if ratio >= score:
+                    best, score = first, ratio
+        if best is None:
+            candidates.append((at, key, node))
+        else:
+            counts[best] = counts.get(best, 1) + 1
+            dropped.add(node)
+    for node, n in counts.items():
+        node.text += f"（{n}）"
+    root[:] = [node for node in root if node not in dropped]
+    return len(dropped)
+
+
+def convert(src, dst, mode="similar"):
+    with TemporaryDirectory(dir=Path(dst).parent) as folder:
+        tmp = Path(folder) / "render.ass"
+        if mode != "off":
+            tree = ET.parse(src)
+            if fold_comments(tree, mode):
+                src = Path(folder) / "render.xml"
+                tree.write(src, encoding="utf-8", xml_declaration=True)
+        _export_ass_from_xml(
+            str(src), str(tmp), (1920, 1080), "Microsoft YaHei", 40, 0.85, 8, 5
+        )
+        tmp.replace(dst)
 
 
 def select(formats, codec):

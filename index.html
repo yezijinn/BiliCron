@@ -639,7 +639,16 @@
             <label
               ><input name="sync" type="checkbox" />运行前自动同步关注 ·
               新关注默认停用</label
-            ><small>始终保存原生 XML 弹幕，日期与条数取交集</small>
+            ><label
+              >ASS 弹幕合并<select name="merge_comments">
+                <option value="similar">相似弹幕</option>
+                <option value="exact">仅完全相同</option>
+                <option value="off">关闭</option>
+              </select></label
+            ><small
+              >从首条起 60 秒内合并，例「精彩（100）」。保留原始
+              XML。新生成或刷新 ASS 时生效。</small
+            >
           </div>
           <fieldset class="limits">
             <legend>大任务下载确认</legend>

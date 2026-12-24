@@ -194,7 +194,7 @@ def merge_short(dbpath, root, base, bv, pages, cfg):
             )
             ass = cfg.ass or any(p.with_suffix(".ass").is_file() for p in paths)
             if ass:
-                convert(xml, out.with_suffix(".ass"))
+                convert(xml, out.with_suffix(".ass"), cfg.merge_comments)
             cover = next(
                 (
                     p.with_suffix(".jpg")

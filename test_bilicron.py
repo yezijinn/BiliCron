@@ -1403,3 +1403,57 @@ def test_retention(tmp_path, monkeypatch):
         assert not main.sql("select * from parts where bvid='BV1'")
         assert not main.sql("select * from archives where bvid='BV1'")
         assert asyncio.run(main.refresh_recent(None, main.Config())) == 0
+
+
+def test_comment_merge(tmp_path):
+    from media import convert
+
+    src = tmp_path / "raw.xml"
+    out = src.with_suffix(".ass")
+
+    def item(at, text):
+        return f'<d p="{at},1,25,16777215,0,0,0,0">{text}</d>'
+
+    data = (
+        "<i><chatid>7</chatid>"
+        + item("60.001", "精彩")
+        + item(60, "精彩")
+        + item(0, "精彩")
+        + "".join(item(n / 10, "赞") for n in range(100))
+        + "</i>"
+    )
+    src.write_bytes(data.encode())
+    for mode in ["similar", "exact", "off", "similar"]:
+        convert(src, out, mode)
+        s = out.read_text("utf-8")
+        assert src.read_bytes() == data.encode()
+        if mode == "off":
+            assert "（100）" not in s and s.count("赞") == 100
+        else:
+            assert "赞（100）" in s and s.count("赞") == 1
+            assert "精彩（2）" in s and s.count("精彩") == 2
+
+
+def test_similar_comments():
+    from xml.etree import ElementTree as ET
+
+    from media import fold_comments
+
+    texts = [
+        "好看",
+        "好看！！",
+        "不好看",
+        "这段视频拍得非常精彩呀",
+        "这段视频拍得非常精彩啊",
+        "这段视频拍得不非常精彩呀",
+        "这个镜头是在第1分钟拍的",
+        "这个镜头是在第2分钟拍的",
+    ]
+    root = ET.Element("i")
+    for t in texts:
+        ET.SubElement(root, "d", p="2,1").text = t
+    ET.SubElement(root, "d", p="2,7").text = "好看"
+    tree = ET.ElementTree(root)
+    assert fold_comments(tree, "exact") == 0
+    assert fold_comments(tree, "similar") == 2
+    assert root[0].text == "好看（2）" and root[-1].text == "好看"
