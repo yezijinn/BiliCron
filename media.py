@@ -1,6 +1,10 @@
+import errno
+import logging
+import os
 import random
 import re
 import secrets
+import struct
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -29,7 +33,7 @@ def clean(s):
 
 
 def names(info, p):
-    stamp = day(info["pubdate"]).replace("-", "")
+    stamp = publication_suffix(info["pubdate"])
     base = f"{clean(info['title'])}_{stamp}"
     multi = len(info["pages"]) > 1
     stem = f"{clean(p['part'])}_P{p['page']:02}_{stamp}" if multi else base
@@ -202,3 +206,47 @@ def download(
         for f in folder.glob(prefix + "*"):
             if f.is_file():
                 f.unlink(missing_ok=True)
+
+
+def publication_suffix(ts):
+    return datetime.fromtimestamp(ts, TZ).strftime("%Y%m%d_%H%M")
+
+
+def stamp_file(path, ts):
+    # Samba DOSATTRIB v5 has a separate Windows creation time (NTTIME).
+    # Preserve flags, attributes and unsupported records. Never alter birth time on disk.
+    if path.is_symlink() or not path.is_file():
+        return
+    ns = int(ts) * 10**9
+    st = path.stat()
+    if st.st_mtime_ns != ns:
+        os.utime(path, ns=(st.st_atime_ns, ns), follow_symlinks=os.name == "nt")
+    if not hasattr(os, "getxattr"):
+        return
+    key = "user.DOSATTRIB"
+    try:
+        raw = os.getxattr(path, key, follow_symlinks=False)
+    except OSError as ex:
+        if ex.errno != errno.ENODATA:
+            return
+        raw = struct.pack("<HHIIIQ", 0, 5, 5, 17, 32, 0)
+    if len(raw) != 24 or raw[:8] != struct.pack("<HHI", 0, 5, 5):
+        return
+    data = bytearray(raw)
+    data[8] |= 16
+    struct.pack_into("<Q", data, 16, (int(ts) + 11644473600) * 10000000)
+    if data != raw:
+        try:
+            os.setxattr(path, key, bytes(data), follow_symlinks=False)
+        except OSError as exc:
+            logging.getLogger("bilicron").warning("共享创建时间写入失败 %s", exc.errno)
+
+
+def stamp_media(movie, ts):
+    if not ts or movie.resolve() != movie:
+        return
+    for ext in (movie.suffix, ".xml", ".ass", ".jpg", ".png"):
+        try:
+            stamp_file(movie.with_suffix(ext), ts)
+        except OSError as exc:
+            logging.getLogger("bilicron").warning("发布时间写入失败 %s", exc.errno)

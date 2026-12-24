@@ -555,7 +555,10 @@ def test_short_merge_end_to_end(tmp_path, monkeypatch):
         main.sql("insert into archives values('BVsample','sub',?)", (str(base),))
         asyncio.run(main.process("BVsample", main.root, None, main.Config(), set()))
         assert len(main.sql("select * from parts")) == 1
-        assert original.is_file()
+        migrated = Path(main.sql("select path from parts")[0]["path"])
+        assert migrated.is_file() and migrated.stem.endswith(
+            media.publication_suffix(1797984000)
+        )
 
 
 def test_schedule_and_refresh_settings(monkeypatch, tmp_path):
@@ -1294,3 +1297,43 @@ def test_block_across_sources(monkeypatch, source):
         main.process("test", main.root, None, main.Config(), set(), source=source)
     )
     v.get_info.assert_awaited_once()
+
+
+def test_publication_time(tmp_path, monkeypatch):
+    import sqlite3
+    from datetime import datetime
+
+    from archive import available_base, migrate_time
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    ts = int(datetime(2026, 12, 12, 12, 12, 37, tzinfo=media.TZ).timestamp())
+    info = dict(pubdate=ts, owner={"name": "甲"}, title="标题", pages=[{}, {}])
+    base, part = media.names(info, dict(part="第一集", page=1))
+    assert base.name == "标题_20261212_1212" and part == "第一集_P01_20261212_1212"
+    with TestClient(main.app):
+        db = main.data / "state.db"
+        old = main.root / "甲" / "标题_20261212"
+        old.mkdir(parents=True)
+        main.sql("insert into archives values('B','sub',?)", (str(old),))
+        f = old / "第一集_P01_20261212.mkv"
+        main.sql(
+            "insert into parts(bvid,cid,page,path,downloaded) values('B',1,1,?,123)",
+            (str(f),),
+        )
+        for ext in (".mkv", ".xml", ".ass", ".jpg"):
+            f.with_suffix(ext).write_bytes(b"test")
+        for _ in range(2):
+            assert migrate_time(db, main.root, "B", ts) == main.root / base
+        dest = main.root / base / (part + ".mkv")
+        assert main.sql("select path,downloaded from parts")[0] == dict(
+            path=str(dest), downloaded=123
+        )
+        for ext in (".mkv", ".xml", ".ass", ".jpg"):
+            assert dest.with_suffix(ext).stat().st_mtime == ts
+        with sqlite3.connect(db) as con:
+            assert available_base(con, main.root / base).name == "标题_2_20261212_1212"
+        main.sql("update archives set source='series'")
+        assert migrate_time(db, main.root, "B", ts + 60) is None
+        assert dest.stat().st_mtime == ts

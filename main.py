@@ -36,8 +36,10 @@ from archive import (
     available_base,
     flatten_singles,
     migrate_names,
+    migrate_time,
     migrate_titles,
     relocate,
+    split_stamp,
     winners,
 )
 from join_parts import merge_short, xml_timeline
@@ -50,6 +52,7 @@ from media import (
     day,
     download,
     names,
+    stamp_media,
 )
 
 data = Path("data")
@@ -815,7 +818,7 @@ async def part(v, info, p, target, cfg, archive=None):
     # Preserve a previous cut when an uploader replaces the video under the same title.
     if sql("select 1 from parts where path=? and cid<>?", (str(movie), cid)):
         name, stamp = (
-            movie.stem.rsplit("_", 1)
+            split_stamp(movie.stem)
             if not info.get("episode_id")
             else (movie.stem, "修订")
         )
@@ -959,6 +962,8 @@ async def part(v, info, p, target, cfg, archive=None):
                     break
     except Exception as e:
         errors.append(stage + " " + reason(e))
+    if not info.get("episode_id") and key[0] == bv:
+        stamp_media(movie, info.get("pubdate"))
     record(" / ".join(errors))
     log.info("%s P%02d · %s", bv, n, " / ".join(errors) or "已完成")
     if stop:
@@ -1024,6 +1029,7 @@ async def refresh_recent(c, cfg, before=None):
             await fetch_xml(
                 v, r["cid"], path.with_suffix(".xml"), cfg.ass, r["segments"]
             )
+            stamp_media(path, get("published:" + r["bvid"]))
             sql(
                 "update parts set xml=1,ass=?,refreshed=? where rowid=?",
                 (int(exists(path.with_suffix(".ass"))), time.time(), r["rowid"]),
@@ -1211,6 +1217,9 @@ async def try_merge(base, bv, pages, cfg):
         result = await asyncio.to_thread(
             merge_short, data / "state.db", root, base, bv, pages, cfg
         )
+        if result.startswith("已无损"):
+            for r in sql("select path from parts where bvid=?", (bv,)):
+                stamp_media(Path(r["path"]), get("published:" + bv))
         log.info("%s · %s", bv, result)
         return result.startswith(("已无损", "总时长"))
     except Exception as e:
@@ -1557,6 +1566,13 @@ async def process_locked(
             if not archive.resolve().is_relative_to(root):
                 raise ValueError("非法归档路径")
             sql("insert into archives values(?,?,?)", (bv, source, str(archive)))
+        if not episode and get("published:" + bv) != info.get("pubdate"):
+            archive = (
+                await asyncio.to_thread(
+                    migrate_time, data / "state.db", root, bv, info["pubdate"]
+                )
+                or archive
+            )
         pages = info["pages"]
         put("pages:" + bv, len(pages))
         combined = sql(

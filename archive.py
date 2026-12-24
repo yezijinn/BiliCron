@@ -222,13 +222,15 @@ def migrate_names(dbpath, root):
 
 
 def valid_base(path, bv):
-    return path.name.endswith("_" + bv) or bool(re.search(r"_\d{8}$", path.name))
+    return path.name.endswith("_" + bv) or bool(
+        re.search(r"_\d{8}(?:_\d{4})?$", path.name)
+    )
 
 
 def available_base(db, base):
     """Reserve names across layouts, even for an archive that has no files yet."""
     candidate = base
-    title, _, date = base.name.rpartition("_")
+    title, date = split_stamp(base.name)
     n = 1
     while db.execute(
         "select 1 from archives where folder=?", (str(candidate),)
@@ -245,7 +247,7 @@ def available_base(db, base):
         n += 1
         candidate = base.with_name(
             f"{title}_{n}_{date}"
-            if re.search(r"_\d{8}$", base.name)
+            if re.search(r"_\d{8}(?:_\d{4})?$", base.name)
             else f"{base.name}-{n}"
         )
     return candidate
@@ -318,3 +320,80 @@ def migrate_titles(dbpath, root, known):
                 raise
             if old.is_dir() and not any(old.iterdir()):
                 old.rmdir()
+
+
+def split_stamp(name):
+    m = re.fullmatch(r"(.+)_(\d{8}(?:_\d{4})?)", name, re.S)
+    return m.groups() if m else (name, "")
+
+
+def migrate_time(dbpath, root, bv, ts):
+    """Only move tracked files. Roll back the whole post on conflict."""
+    from media import publication_suffix, stamp_media
+
+    stamp = publication_suffix(ts)
+    with closing(sqlite3.connect(dbpath, timeout=30)) as db:
+        db.execute("begin immediate")
+        row = db.execute(
+            "select folder from archives where bvid=? and source!='series'", (bv,)
+        ).fetchone()
+        if not row:
+            return
+        old = Path(row[0])
+        title, previous = split_stamp(old.name)
+        if not previous or old.resolve() != old or not old.is_relative_to(root):
+            raise ValueError("归档路径异常")
+        if previous == stamp:
+            new = old
+        else:
+            new = available_base(db, old.with_name(f"{title}_{stamp}"))
+        moves = {}
+        updates = []
+        for rid, name in db.execute("select rowid,path from parts where bvid=?", (bv,)):
+            movie = Path(name)
+            if movie.parent not in (old, old.parent) or movie.resolve() != movie:
+                raise ValueError("文件路径异常")
+            stem, tail = split_stamp(movie.stem)
+            if not tail:
+                raise ValueError("无法识别日期")
+            target = new.name if movie.stem == old.name else f"{stem}_{stamp}"
+            dest = (new if movie.parent == old else new.parent) / (
+                target + movie.suffix
+            )
+            updates.append((str(dest), rid))
+            if dest == movie:
+                continue
+            for ext in (movie.suffix, ".xml", ".ass", ".jpg", ".png"):
+                src = movie.with_suffix(ext)
+                dst = dest.with_suffix(ext)
+                if (
+                    src.is_symlink()
+                    or dst.is_symlink()
+                    or dst.exists()
+                    or dst in moves.values()
+                ):
+                    raise FileExistsError(str(dst))
+                if src.is_file():
+                    moves[src] = dst
+        done = []
+        try:
+            for src, dst in moves.items():
+                dst.parent.mkdir(exist_ok=True, parents=True)
+                src.rename(dst)
+                done.append((src, dst))
+            db.executemany("update parts set path=? where rowid=?", updates)
+            db.execute("update archives set folder=? where bvid=?", (str(new), bv))
+            db.execute(
+                "insert or replace into kv values(?,?)",
+                ("published:" + bv, str(int(ts))),
+            )
+            db.commit()
+        except Exception:
+            for src, dst in reversed(done):
+                dst.rename(src)
+            raise
+        if old != new and old.is_dir() and not any(old.iterdir()):
+            old.rmdir()
+        for path, _ in updates:
+            stamp_media(Path(path), ts)
+        return new
