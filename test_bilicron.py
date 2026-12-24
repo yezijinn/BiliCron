@@ -151,6 +151,7 @@ def test_board_order_and_overlap(monkeypatch, tmp_path):
 
 
 def test_seven_days(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "get", lambda key, default=None: default)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(main, "root", tmp_path)
     main.data.mkdir()
@@ -786,7 +787,11 @@ def test_manual_priority(monkeypatch):
 
     monkeypatch.setattr(main, "config", main.Config)
     monkeypatch.setattr(main, "sql", lambda *_: [])
-    monkeypatch.setattr(main, "get", lambda *_: "flat")
+    monkeypatch.setattr(
+        main,
+        "get",
+        lambda key, default=None: "flat" if key == "active_layout" else default,
+    )
     monkeypatch.setattr(main, "boards", main.Boards)
     monkeypatch.setattr(main, "cred", lambda: None)
     monkeypatch.setattr(main.user, "User", lambda *a, **k: None)
@@ -805,7 +810,6 @@ def test_manual_priority(monkeypatch):
     assert events == ["check"] * 4 + ["download"] * 4 + [
         "check",
         "download",
-        "boards",
         "refresh",
     ]
 
@@ -1183,3 +1187,110 @@ def test_cleanup(tmp_path, monkeypatch):
         assert "已清理" in client.post("/direct", json={"text": bv}).json()["message"]
         assert client.post("/cleanup/allow/" + bv, json={}).is_success
         assert not main.get("removed")
+
+
+def test_space_links_and_blocks(monkeypatch):
+    link = "https://space.bilibili.com/123?spm_id_from=333.337.search-card.all.click"
+    assert main.Sub(uid=link).uid == 123
+    with pytest.raises(ValueError):
+        main.Sub(uid="https://space.bilibili.com.evil/123")
+    rules = main.BlockRules(creators=link + "\n123", keywords="Test\n广告")
+    assert rules.creators == "123"
+    monkeypatch.setattr(
+        main, "get", {"blocks": rules.model_dump(), "removed": {"gone": "gone"}}.get
+    )
+    assert main.blocked("x", 123)
+    assert main.blocked("x", 1, "abcTEST")
+    assert main.denied(dict(bvid="x", title="abc", pages=[dict(part="这是广告")]))
+    assert main.blocked("gone")
+    assert not main.blocked("x", 12, "abcd")
+
+
+def test_board_schedule():
+    from datetime import datetime
+
+    def at(hour):
+        return datetime(2026, 12, 1, hour, tzinfo=main.TZ)
+
+    b = main.Boards(weekly=True)
+    assert not main.board_due(at(8), b, {})
+    assert main.board_due(at(10), b, {}) == ["weekly"]
+    item = dict(day="2026-12-01", tries=1, next=at(14).timestamp())
+    h = {"weekly": item}
+    assert not main.board_due(at(13), b, h)
+    assert main.board_due(at(14), b, h)
+    item.update(tries=2, next=at(22).timestamp())
+    assert not main.board_due(at(21), b, h)
+    assert main.board_due(at(22), b, h)
+    item.update(tries=3)
+    assert not main.board_due(at(23), b, h)
+
+
+def test_add_profile(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    u = AsyncMock()
+    u.get_user_info.return_value = {"name": "示例"}
+    monkeypatch.setattr(main.user, "User", lambda *a, **kw: u)
+    run = AsyncMock()
+    monkeypatch.setattr(main, "run", run)
+    with TestClient(main.app) as client:
+        client.headers.update({"X-BiliCron": "1"})
+        assert client.post(
+            "/sub?added=true",
+            json={"uid": "https://space.bilibili.com/123?x=1", "limit": 3},
+        ).is_success
+        assert client.get("/state").json()["subs"][0]["name"] == "示例"
+        run.assert_awaited_once_with(False, only_uid=123)
+
+
+def test_board_failure_isolated(monkeypatch):
+    state = {}
+    monkeypatch.setattr(main, "get", state.get)
+    monkeypatch.setattr(main, "put", state.__setitem__)
+    monkeypatch.setattr(main, "pause", AsyncMock())
+    fetch = AsyncMock(
+        side_effect=[
+            [dict(bvid="test", title="题", owner={"mid": 1})],
+            RuntimeError("412"),
+        ]
+    )
+    monkeypatch.setattr(main, "get_board", fetch)
+    b = main.Boards(ranking=True, weekly=True)
+    with pytest.raises(RuntimeError):
+        asyncio.run(main.collect_boards(b, ["ranking", "weekly"]))
+    h = state["board_history"]
+    assert h["ranking"]["done"] and h["weekly"]["tries"] == 1
+    assert state["snapshots"]["ranking"][0]["bvid"] == "test"
+    assert 14398 < h["weekly"]["next"] - main.time.time() <= 14400
+    monkeypatch.setattr(main, "get_board", AsyncMock(side_effect=ValueError()))
+    asyncio.run(main.collect_boards(b, ["weekly"]))
+    assert (
+        h["weekly"]["tries"] == 2
+        and 28798 < h["weekly"]["next"] - main.time.time() <= 28800
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["ranking", "popular", "weekly", "direct", "like", "favorite", "sub", "series"],
+)
+def test_block_across_sources(monkeypatch, source):
+    v = AsyncMock()
+    v.get_info.return_value = dict(
+        bvid="test",
+        owner=dict(mid=999),
+        title="题",
+        pages=[dict(cid=1, page=1, part="题")],
+    )
+    monkeypatch.setattr(main.video, "Video", lambda **kwargs: v)
+    monkeypatch.setattr(main, "pause", AsyncMock())
+    monkeypatch.setattr(main, "get", {"blocks": {"creators": "999"}}.get)
+    monkeypatch.setattr(
+        main, "sql", lambda *a: pytest.fail("blocked item must not be archived")
+    )
+    asyncio.run(
+        main.process("test", main.root, None, main.Config(), set(), source=source)
+    )
+    v.get_info.assert_awaited_once()

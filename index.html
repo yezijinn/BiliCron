@@ -391,7 +391,7 @@
     <nav>
       <button class="on">订阅管理</button><button>下载记录</button
       ><button>下载设置</button><button>账号绑定</button
-      ><button>资源清理</button>
+      ><button>资源清理</button> <button>黑名单</button>
     </nav>
     <section>
       <article>
@@ -469,8 +469,9 @@
             >
           </div>
           <small
-            >按原始名次选取，去重优先级为 UP 主订阅 ＞ 收藏 ＞ 点赞 ＞
-            全站排行榜 ＞ 每周必看 ＞
+            >每天 10:00 独立刷新，失败后间隔 4、8
+            小时重试，最多三次。按原始名次选取，去重优先级为 UP 主订阅 ＞ 收藏
+            ＞ 点赞 ＞ 全站排行榜 ＞ 每周必看 ＞
             综合热门。榜单按榜名归档。弹幕更新天数可在下载设置中修改。</small
           >
         </form>
@@ -747,7 +748,9 @@
               <option value="extras">全部外挂及封面</option>
               <option value="all">整条投稿（含全部分 P）</option>
             </select>
-            <button class="pink" id="previewDisk" disabled>预览清理</button>
+            <button class="pink" id="previewDisk" disabled>
+              预览并删除所选
+            </button>
           </div>
         </div>
         <div class="scroll" style="max-height: 55vh; margin-top: 12px">
@@ -793,6 +796,39 @@
         ><button class="pink" id="commitDisk" disabled>永久删除</button>
       </div>
     </dialog>
+    <section hidden>
+      <article>
+        <form id="blockForm">
+          <div class="row">
+            <h2>下载黑名单</h2>
+            <button class="primary">保存黑名单</button>
+          </div>
+          <p>
+            命中任一规则就禁止下载，优先于所有来源和手动下载。已有文件不会被删除，已经开始传输的文件不会被中断。
+          </p>
+          <div class="grid">
+            <label
+              >UP 主 · 每行一个 UID 或主页链接<textarea
+                name="creators"
+                rows="8"
+                placeholder="数字 UID 或 space.bilibili.com 主页链接"
+              ></textarea>
+            </label>
+            <label
+              >标题包含 · 每行一个关键词<textarea
+                name="keywords"
+                rows="8"
+                placeholder="不区分英文大小写，按文字包含匹配"
+              ></textarea>
+            </label>
+          </div>
+          <small
+            >投稿总标题或任一分 P
+            标题匹配时，跳过整条投稿。删除并拉黑的视频在「资源清理」底部解除。</small
+          >
+        </form>
+      </article>
+    </section>
     <article>
       <div class="row">
         <h2>运行日志</h2>
@@ -812,7 +848,13 @@
       </div>
       <div class="grid">
         <label
-          >UP 主 UID<input required name="uid" type="number" min="1" /></label
+          >UP 主 UID 或个人主页链接<input
+            required
+            name="uid"
+            type="text"
+            placeholder="https://space.bilibili.com/…" /><small
+            id="uidHint"
+          ></small></label
         ><label><input type="checkbox" name="enabled" checked />启用订阅</label>
         <label class="wide"
           >下载目录<input
@@ -985,8 +1027,16 @@
         const sub = document.createElement("small");
         sub.textContent = g.bv + " · " + g.parts + " P · " + g.folder;
         title.append(document.createElement("br"), sub);
+        const del = document.createElement("button");
+        del.textContent = "删除并拉黑";
+        del.className = "pink";
+        del.disabled = g.unsafe || !!g.missing;
+        del.onclick = () => previewRemoval("all", [g.bv]);
+        const controls = document.createElement("div");
+        controls.className = "actions";
+        controls.append(check, del);
         row("diskRows", [
-          check,
+          controls,
           title,
           dayDisk(g) || "—",
           sizeText(g.sizes.video),
@@ -1042,9 +1092,12 @@
       await loadDisk();
       refresh();
     };
-    $("previewDisk").onclick = async () => {
-      const mode = $("modeDisk").value,
-        ids = selectedDisk().map((g) => g.bv);
+    $("previewDisk").onclick = () =>
+      previewRemoval(
+        $("modeDisk").value,
+        selectedDisk().map((g) => g.bv),
+      );
+    async function previewRemoval(mode, ids) {
       const plan = await api("cleanup/preview", { mode, ids });
       diskToken = plan.token;
       $("deleteSummary").textContent =
@@ -1061,7 +1114,7 @@
       $("deleteCheck").checked = false;
       $("commitDisk").disabled = true;
       $("deleteDisk").showModal();
-    };
+    }
     $("deleteCheck").onchange = () => {
       $("commitDisk").disabled = !$("deleteCheck").checked;
     };
@@ -1104,7 +1157,7 @@
         btn.onclick = () => edit(s);
         row("subs", [
           cb,
-          (s.name || "待获取") + " · " + s.uid,
+          (s.name || "昵称未同步") + " · " + s.uid,
           s.source === "manual" ? "手动" : "关注",
           s.clear_date ? "不限" : s.after || state.config.after || "不限",
           (s.limit ?? state.config.limit) || "不限",
@@ -1122,6 +1175,7 @@
       if (first) {
         fill($("cfg"), state.config);
         fill($("boards"), state.boards);
+        fill($("blockForm"), state.blocks);
         fill($("socialForm"), state.social);
         first = false;
       }
@@ -1254,7 +1308,20 @@
           p.path,
         ]);
     }
+    $("sub").elements.uid.oninput = (e) => {
+      const m = e.target.value
+        .trim()
+        .match(
+          /^(?:(?:https?:\/\/)?space\.bilibili\.com\/)?([1-9]\d*)(?:[/?#].*)?$/i,
+        );
+      $("uidHint").textContent = m
+        ? "已识别 UID " + m[1]
+        : "请填写数字 UID 或个人主页链接";
+    };
     function edit(s) {
+      $("uidHint").textContent = s
+        ? ""
+        : "保存后立即读取昵称并检查已启用的投稿";
       $("problem").textContent = "";
       fill($("sub"), s || { enabled: true });
       $("sub").elements.uid.readOnly = !!s;
@@ -1271,7 +1338,11 @@
     $("sub").onsubmit = async (e) => {
       e.preventDefault();
       try {
-        await api("sub", read(e.target));
+        const result = await api(
+          e.target.elements.uid.readOnly ? "sub" : "sub?added=true",
+          read(e.target),
+        );
+        notify(result.message);
         $("dlg").close();
         refresh();
       } catch (err) {
@@ -1309,6 +1380,12 @@
       } finally {
         btn.disabled = false;
       }
+    };
+    $("blockForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const saved = await api("blocks", read(e.target));
+      fill(e.target, saved);
+      notify("黑名单已保存");
     };
     $("boards").onsubmit = async (e) => {
       e.preventDefault();

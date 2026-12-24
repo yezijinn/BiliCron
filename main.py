@@ -146,7 +146,67 @@ class Config(Rules):
     layout: Literal["flat", "nested"] = "flat"
 
 
+def parse_uid(value):
+    m = re.fullmatch(
+        r"(?:(?:https?://)?space\.bilibili\.com/)?([1-9][0-9]{0,18})(?:/[^?#\s]*)?(?:[?#][^\s]*)?",
+        str(value).strip(),
+        re.I,
+    )
+    if not m or int(m[1]) > 9223372036854775807:
+        raise ValueError("请输入 UID 或 B 站个人主页链接")
+    return int(m[1])
+
+
+class BlockRules(BaseModel):
+    creators: str = Field("", max_length=20000)
+    keywords: str = Field("", max_length=20000)
+
+    @field_validator("creators")
+    @classmethod
+    def ids(cls, v):
+        return "\n".join(
+            dict.fromkeys(
+                str(parse_uid(line)) for line in v.splitlines() if line.strip()
+            )
+        )
+
+    @field_validator("keywords")
+    @classmethod
+    def words(cls, v):
+        return "\n".join(
+            dict.fromkeys(line.strip() for line in v.splitlines() if line.strip())
+        )
+
+
+def blocked(bv, uid=None, *titles):
+    if bv in get("removed", {}):
+        return True
+    rules = get("blocks", {})
+    if str(uid) in rules.get("creators", "").splitlines():
+        return True
+    return any(
+        word.casefold() in str(t).casefold()
+        for word in rules.get("keywords", "").splitlines()
+        for t in titles
+        if t
+    )
+
+
+def denied(info):
+    return blocked(
+        info["bvid"],
+        info.get("owner", {}).get("mid"),
+        info.get("title"),
+        *(p.get("part") for p in info.get("pages", [])),
+    )
+
+
 class Sub(Rules):
+    @field_validator("uid", mode="before")
+    @classmethod
+    def normalize_uid(cls, value):
+        return parse_uid(value)
+
     uid: int = Field(gt=0, le=9223372036854775807)
     enabled: bool = True
     clear_date: bool = False
@@ -278,6 +338,9 @@ async def lifespan(app):
         put("title_first", True)
     apply_layout(config().layout)
     scheduler.add_job(start, trigger(config()), id="daily", misfire_grace_time=3600)
+    scheduler.add_job(
+        board_tick, "interval", seconds=60, id="boards", next_run_time=datetime.now(TZ)
+    )
     scheduler.start()
     log.info("服务启动")
     if not get("short_parts_checked"):
@@ -492,6 +555,7 @@ async def state():
         f.seek(max(0, os.fstat(f.fileno()).st_size - 24000))
         lines = f.read().decode(errors="ignore").splitlines()[-100:]
     return dict(
+        blocks=get("blocks", {}),
         config=config(),
         large_defaults=Config().model_dump(
             include={"large_parts", "large_hours", "large_gib"}
@@ -514,6 +578,12 @@ async def state():
             "select count(*) total,count(case when error not in ('','处理中') then 1 end) errors,count(case when error='处理中' then 1 end) pending from parts"
         )[0],
     )
+
+
+@app.post("/blocks")
+async def save_blocks(rules: BlockRules):
+    put("blocks", rules.model_dump())
+    return rules
 
 
 @app.post("/boards")
@@ -543,12 +613,37 @@ async def save(c: Config):
 
 
 @app.post("/sub")
-async def sub(s: Sub):
+async def sub(s: Sub, added: bool = False):
+    global task
+    if added and blocked("", s.uid):
+        raise HTTPException(400, "此 UP 主已被拉黑")
     directory(s.path)
+    name = ""
+    if added:
+        try:
+            name = (await user.User(s.uid, credential=cred()).get_user_info())["name"]
+        except Exception as ex:
+            if "风控" in reason(ex):
+                raise HTTPException(429, "B 站限制访问，请稍后添加")
+            raise HTTPException(400, "无法读取主页，请检查 UID 或稍后重试")
     sql(
-        "insert into subs(uid,source,rule) values(?,'manual',?) on conflict(uid) do update set rule=excluded.rule,active=1",
-        (s.uid, s.model_dump_json()),
+        "insert into subs(uid,name,source,rule) values(?,?,'manual',?) on conflict(uid) do update set rule=excluded.rule,active=1,name=case when excluded.name='' then subs.name else excluded.name end",
+        (s.uid, name, s.model_dump_json()),
     )
+    if added and s.enabled:
+        previous = task if busy() else None
+
+        async def check():
+            if previous:
+                await previous
+            await run(False, only_uid=s.uid)
+
+        task = asyncio.create_task(check())
+        return {
+            "message": name
+            + (" 已排队，当前任务后检查" if previous else " 已开始检查并下载")
+        }
+    return {"message": "已保存"}
 
 
 @app.post("/delete/{uid}")
@@ -822,6 +917,9 @@ async def part(v, info, p, target, cfg, archive=None):
                         cfg.large_gib,
                     )
                     async with slots:
+                        if denied(info):
+                            record("黑名单已阻止下载")
+                            return
                         await asyncio.to_thread(
                             download, bv, n, movie, cookies, cfg.codec, *extra
                         )
@@ -913,6 +1011,8 @@ async def refresh_recent(c, cfg, before=None):
     )
     count = 0
     for r in rows:
+        if blocked(r["bvid"], get("owner:" + r["bvid"]), r["title"], r["part_title"]):
+            continue
         path = Path(r["path"])
         if not path.resolve().is_relative_to(root) or not exists(path):
             continue
@@ -972,25 +1072,138 @@ def archive_init():
     put("layout_v2", True)
 
 
-async def collect_boards(b):
-    snapshots = {}
-    for key, label in BOARD_NAMES.items():
+def board_due(now, b, history):
+    today = now.date().isoformat()
+    due = []
+    for key in BOARD_NAMES:
         if not getattr(b, key):
             continue
+        h = history.get(key, {})
+        if h.get("day") != today:
+            if now.hour == 10 or h.get("planned") == today:
+                due.append(key)
+        elif not h.get("done") and h["tries"] < 3 and now.timestamp() >= h["next"]:
+            due.append(key)
+    return due
+
+
+async def board_tick():
+    global task
+    b = boards()
+    now = datetime.now(TZ)
+    history = get("board_history", {})
+    due = board_due(now, b, history)
+    if busy() or quick_tasks:
+        if now.hour == 10 and due:
+            for key in due:
+                history.setdefault(key, {})["planned"] = now.date().isoformat()
+            put("board_history", history)
+        return
+    if due or any(
+        getattr(b, k)
+        and h.get("pending")
+        and h.get("day") == now.date().isoformat()
+        and h.get("resume_at", float("inf")) <= time.time()
+        for k, h in history.items()
+    ):
+        task = asyncio.create_task(board_run(b, due))
+
+
+async def collect_boards(b, due=None):
+    snapshots = get("snapshots", {}) if due is not None else {}
+    history = get("board_history", {})
+    now = datetime.now(TZ)
+    day_key = now.date().isoformat()
+    for key in ("ranking", "popular", "weekly"):
+        label = BOARD_NAMES[key]
+        if not getattr(b, key) or (due is not None and key not in due):
+            continue
+        old = history.get(key, {})
+        tries = (old.get("tries", 0) if old.get("day") == day_key else 0) + 1
+        h = history[key] = dict(day=day_key, tries=tries, done=False)
         try:
             await pause()
             rows = await get_board(key, b)
+            if not rows:
+                raise ValueError("空榜单")
             snapshots[key] = [
                 dict(bvid=x["bvid"], title=x["title"], uid=x["owner"]["mid"])
                 for x in rows
             ]
+            h["done"] = True
+            h["pending"] = True
             log.info("%s · 取前 %d 条", label, len(rows))
         except Exception as e:
-            log.error("%s 读取失败 %s", label, reason(e))
+            h["next"] = time.time() + (4 if tries == 1 else 8) * 3600
+            log.warning(
+                "%s 第 %d 次读取失败 %s · %s",
+                label,
+                tries,
+                reason(e),
+                "今日停止"
+                if tries >= 3
+                else ("4 小时后重试" if tries == 1 else "8 小时后重试"),
+            )
             if "风控" in reason(e):
+                # Stop API calls for this pass; defer unrequested boards without charging an attempt.
+                for rest in due or []:
+                    if (
+                        rest == key
+                        or history.get(rest, {}).get("done")
+                        and history[rest].get("day") == day_key
+                    ):
+                        continue
+                    if history.get(rest, {}).get("day") != day_key:
+                        history[rest] = dict(
+                            day=day_key, tries=0, next=h["next"], done=False
+                        )
+                    else:
+                        history[rest]["next"] = max(
+                            history[rest].get("next", 0), h["next"]
+                        )
+                for entry in history.values():
+                    if entry.get("pending"):
+                        entry["resume_at"] = time.time() + 4 * 3600
+                put("board_history", history)
+                put("snapshots", snapshots)
                 raise
-    put("snapshots", snapshots)
+        put("board_history", history)
+        put("snapshots", snapshots)
     return snapshots
+
+
+async def board_run(b, due):
+    global progress
+    progress = "正在检查每日榜单"
+    try:
+        snaps = await collect_boards(b, due)
+        cfg = config()
+        c = cred()
+        seen = set()
+        batch = DownloadBatch()
+        history = get("board_history", {})
+        ready = {
+            k: v
+            for k, v in snaps.items()
+            if getattr(b, k) and history.get(k, {}).get("pending")
+        }
+        for key in ready:
+            history[key].pop("resume_at", None)
+        put("board_history", history)
+        for bv, source in winners(ready).items():
+            item = next(x for x in snaps[source] if x["bvid"] == bv)
+            if blocked(bv, item["uid"], item["title"]):
+                continue
+            progress = "检查" + BOARD_NAMES[source]
+            await process(
+                bv, directory(cfg.path), c, cfg, seen, source=source, batch=batch
+            )
+        await batch.execute()
+        for key in ready:
+            history[key]["pending"] = False
+        put("board_history", history)
+    except Exception as ex:
+        log.error("榜单任务停止 %s", reason(ex))
 
 
 async def try_merge(base, bv, pages, cfg):
@@ -1031,7 +1244,7 @@ async def upgrade_parts(pending):
 async def download_post(v, info, target, cfg, archive):
     for page in info["pages"]:
         await part(v, info, page, target, cfg, archive)
-        if info["bvid"] in get("warnings", {}):
+        if denied(info) or info["bvid"] in get("warnings", {}):
             return
     if len(info["pages"]) > 1:
         await try_merge(archive, info["bvid"], info["pages"], cfg)
@@ -1249,7 +1462,7 @@ async def process(
     episode=None,
     prepared=None,
 ):
-    if bv in get("removed", {}):
+    if blocked(bv, uid):
         return
     if not episode and not prepared and bv in quick_tasks:
         log.info("%s 已暂停或正在单独下载，本轮跳过", bv)
@@ -1263,7 +1476,7 @@ async def process(
 async def process_locked(
     bv, target, c, cfg, seen, uid, source, batch, episode, prepared
 ):
-    if bv in seen:
+    if bv in seen or blocked(bv, uid):
         return
     seen.add(bv)
     try:
@@ -1274,6 +1487,13 @@ async def process_locked(
             await pause()
             v = video.Video(bvid=bv, credential=c)
             info = await v.get_info()
+        if denied(info) or (episode and blocked(bv, None, episode[0].name)):
+            log.info("%s 命中黑名单，跳过", bv)
+            if prepared:
+                quick_status[bv] = "命中黑名单，已跳过"
+            return
+        if info.get("owner", {}).get("mid"):
+            put("owner:" + bv, info["owner"]["mid"])
         if not episode and (
             info.get("redirect_url")
             or sql("select 1 from archives where source='series' and bvid=?", (bv,))
@@ -1321,7 +1541,10 @@ async def process_locked(
             original = (
                 clean(current[0]["name"]) if current and current[0]["name"] else ""
             )
-            if original and not parent.exists() and (target / original).is_dir():
+            if original and (
+                info["owner"].get("mid") != uid
+                or (not parent.exists() and (target / original).is_dir())
+            ):
                 parent = target / original
             if not original or info["owner"].get("mid") == uid:
                 sql("update subs set name=? where uid=?", (parent.name, uid))
@@ -1376,7 +1599,7 @@ async def process_locked(
             raise
 
 
-async def run(sync_only, resume=False, manual=False):
+async def run(sync_only, resume=False, manual=False, only_uid=None):
     global progress
     progress = "正在检查订阅"
     started = time.time()
@@ -1384,7 +1607,7 @@ async def run(sync_only, resume=False, manual=False):
     c = cred()
     log.info("开始%s", "同步关注" if sync_only else "检查订阅")
     try:
-        if cfg.sync or sync_only:
+        if (cfg.sync and not only_uid) or sync_only:
             try:
                 await follows(c)
             except Exception as e:
@@ -1394,14 +1617,12 @@ async def run(sync_only, resume=False, manual=False):
         if sync_only:
             return
         sources = [s for s in subscriptions() if s["enabled"]]
-        snapshots = (
-            get("snapshots", {})
-            if resume
-            else {}
-            if manual
-            else await collect_boards(boards())
-        )
-        if not resume and not manual:
+        sources = [
+            r
+            for r in sources
+            if (not only_uid or r["uid"] == only_uid) and not blocked("", r["uid"])
+        ]
+        if not resume and not manual and not only_uid:
             progress = "正在更新弹幕"
             await refresh_recent(c, cfg)
         seen = set()
@@ -1441,6 +1662,8 @@ async def run(sync_only, resume=False, manual=False):
                 limit = cfg.limit if s["limit"] is None else s["limit"]
                 target = directory(s["path"] or cfg.path)
                 async for x in posts(u, after, limit):
+                    if blocked(x["bvid"], uid, x.get("title")):
+                        continue
                     if completed.get(x["bvid"]) == "sub":
                         seen.add(x["bvid"])
                         continue
@@ -1454,6 +1677,9 @@ async def run(sync_only, resume=False, manual=False):
                     return
         if manual:
             await flush()
+        if only_uid:
+            await flush()
+            return
         if social().favorite or social().like:
             try:
                 await social_jobs(c, cfg, seen, batch)
@@ -1462,25 +1688,6 @@ async def run(sync_only, resume=False, manual=False):
                 if "风控" in reason(ex):
                     raise
             if manual:
-                await flush()
-        if manual:
-            progress = "正在获取榜单"
-            snapshots = await collect_boards(boards())
-        picks = winners(snapshots)
-        log.info(
-            "榜单共 %d 个席位，去重后还需检查 %d 个 BV",
-            sum(map(len, snapshots.values())),
-            len(set(picks) - seen),
-        )
-        for i, (bv, source) in enumerate(picks.items(), 1):
-            progress = f"检查榜单 {i}/{len(picks)}"
-            if completed.get(bv) == source:
-                seen.add(bv)
-                continue
-            await process(
-                bv, directory(cfg.path), c, cfg, seen, source=source, batch=batch
-            )
-            if manual and len(batch.jobs) >= 4:
                 await flush()
         progress = "正在检查番剧"
         await series_jobs(cfg, c, seen, batch)
@@ -1657,6 +1864,8 @@ async def direct(req: Direct):
         )
     if bv in get("removed", {}):
         return dict(bvid=bv, message="已清理并阻止重下，请在资源清理中解除")
+    if blocked(bv, get("owner:" + bv)):
+        return dict(bvid=bv, message="命中黑名单，已跳过")
     if bv in get("warnings", {}) or bv in get("paused_videos", []):
         return dict(bvid=bv, message="大任务已暂停，请在待确认列表核对后再下载")
     if bv in quick_tasks or video_lock(bv).locked():
@@ -1672,6 +1881,9 @@ async def direct(req: Direct):
         try:
             v = video.Video(bvid=bv, credential=c)
             info = await v.get_info()
+            if denied(info):
+                quick_status[bv] = "命中黑名单，已跳过"
+                return
             if info.get("redirect_url"):
                 quick_status[bv] = "番剧请使用下载设置中的番剧订阅"
                 return
@@ -1825,6 +2037,8 @@ async def confirm_video(key: str, body: Confirmation):
         raise HTTPException(409, "已有下载任务，请稍后重试")
     if item["line"] and item["line"] not in config().series.splitlines():
         raise HTTPException(409, "该番剧订阅已移除")
+    if blocked(key, get("owner:" + key), item["title"]):
+        raise HTTPException(409, "已被黑名单阻止")
     put("approved:" + key, item["sig"])
     put("paused_videos", [x for x in get("paused_videos", []) if x != key])
     del pending[key]
