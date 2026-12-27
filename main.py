@@ -4,7 +4,6 @@ import io
 import json
 import logging
 import os
-import random
 import re
 import secrets
 import shutil
@@ -29,7 +28,11 @@ from fastapi.responses import FileResponse, Response
 from PIL import Image
 from pydantic import BaseModel, Field, field_validator
 
+import channels
+import creator_rules
+import douyin
 import feeds
+import pacing
 from archive import (
     BOARD_NAMES,
     SOURCE_NAMES,
@@ -70,7 +73,6 @@ account_lock = asyncio.Lock()
 quick_tasks = {}
 quick_status = {}
 video_locks = {}
-slots = asyncio.Semaphore(2)
 
 
 def sql(q, args=()):
@@ -303,8 +305,8 @@ async def lifespan(app):
     task = None
     scheduler = AsyncIOScheduler(timezone=TZ)
     account_lock = asyncio.Lock()
-    global slots
-    slots = asyncio.Semaphore(2)
+    for platform in (pacing.bili, pacing.dy, pacing.yt):
+        platform.reset()
     video_locks.clear()
     quick_tasks.clear()
     quick_status.clear()
@@ -344,11 +346,34 @@ async def lifespan(app):
         migrate_titles(data / "state.db", root, known)
         put("title_first", True)
     apply_layout(config().layout)
+    creator_rules.set_limits(config())
     scheduler.add_job(start, trigger(config()), id="daily", misfire_grace_time=3600)
     scheduler.add_job(
         board_tick, "interval", seconds=60, id="boards", next_run_time=datetime.now(TZ)
     )
+    if os.getenv("WITH_DOUYIN") == "1":
+        scheduler.add_job(
+            douyin.tick,
+            trigger(config()),
+            id="douyin",
+        )
+        scheduler.add_job(
+            douyin.hot_tick, "cron", hour=10, minute=0, jitter=300, id="dyhot"
+        )
+    if os.getenv("WITH_CHANNELS") == "1":
+        channels.resume_downloads()
+        scheduler.add_job(
+            channels.tick,
+            trigger(config()),
+            id="channels",
+        )
+    scheduler.add_job(
+        retry_downloads, "interval", seconds=45, jitter=8, id="resume_files"
+    )
+    retry_after.clear()
     scheduler.start()
+    if os.getenv("WITH_DOUYIN") == "1":
+        douyin.restore_queue()
     log.info("服务启动")
     if not get("short_parts_checked"):
         pending = sql(
@@ -358,8 +383,12 @@ async def lifespan(app):
             task = asyncio.create_task(upgrade_parts(pending))
         else:
             put("short_parts_checked", True)
+    if sql("select 1 from kv where key like 'transfer:%' limit 1"):
+        task = asyncio.create_task(resume_transfers(task))
     yield
     scheduler.shutdown(wait=False)
+    await douyin.stop()
+    await channels.stop()
     if task and not task.done():
         task.cancel()
     for job in list(quick_tasks.values()):
@@ -378,6 +407,10 @@ app = FastAPI(
 )
 
 
+app.include_router(douyin.router)
+app.include_router(channels.router)
+
+
 @app.middleware("http")
 async def auth(req: Request, call):
     password = os.getenv("ADMIN_PASSWORD", "")
@@ -394,6 +427,18 @@ async def auth(req: Request, call):
         return Response(status_code=403)
     if req.method != "GET" and req.headers.get("x-bilicron") != "1":
         return Response(status_code=403)
+    if req.url.path.startswith("/douyin/") and os.getenv("WITH_DOUYIN") != "1":
+        return Response(
+            '{"detail":"请先按 README 启用抖音组件"}',
+            status_code=503,
+            media_type="application/json",
+        )
+    if req.url.path.startswith("/channels/") and os.getenv("WITH_CHANNELS") != "1":
+        return Response(
+            '{"detail":"请按 README 开启作者追更组件"}',
+            status_code=503,
+            media_type="application/json",
+        )
     res = await call(req)
     res.headers.update(
         {
@@ -570,6 +615,13 @@ async def state():
         lines = f.read().decode(errors="ignore").splitlines()[-100:]
     return dict(
         blocks=get("blocks", {}),
+        dy_enabled=os.getenv("WITH_DOUYIN") == "1",
+        dy_verification=douyin.challenge is not None,
+        cooling={
+            p.name: max(0, int(p.until - time.monotonic()))
+            for p in (pacing.bili, pacing.dy, pacing.yt)
+        },
+        channels_enabled=os.getenv("WITH_CHANNELS") == "1",
         config=config(),
         large_defaults=Config().model_dump(
             include={"large_parts", "large_hours", "large_gib"}
@@ -623,7 +675,11 @@ async def save(c: Config):
     if not busy() and not quick_tasks and c.layout != get("active_layout"):
         apply_layout(c.layout)
     scheduler.reschedule_job("daily", trigger=cron)
+    for name in ("douyin", "channels"):
+        if scheduler.get_job(name):
+            scheduler.reschedule_job(name, trigger=trigger(c))
     put("config", c.model_dump(mode="json"))
+    creator_rules.set_limits(c)
 
 
 @app.post("/sub")
@@ -635,6 +691,7 @@ async def sub(s: Sub, added: bool = False):
     name = ""
     if added:
         try:
+            await pause()
             name = (await user.User(s.uid, credential=cred()).get_user_info())["name"]
         except Exception as ex:
             if "风控" in reason(ex):
@@ -669,7 +726,7 @@ active_batch = ContextVar("active_batch", default=None)
 
 
 class DownloadBatch:
-    """Queue one job per BV and pace network starts across both workers."""
+    """One job per BV. All entry points share the same transfer lane."""
 
     def __init__(self):
         self.jobs = []
@@ -677,24 +734,15 @@ class DownloadBatch:
         self.reserved = set()
         self.stop = False
         self.access = asyncio.Lock()
-        self.launch = asyncio.Lock()
-        self.started = False
 
     async def before_download(self):
-        async with self.launch:
-            if self.started:
-                seconds = random.uniform(12, 30)
-                log.info("下一次下载前冷却 %.1f 秒", seconds)
-                await asyncio.sleep(seconds)
-            await pause()
-            if self.stop:
-                raise RuntimeError("412")
-            self.started = True
+        await pause()
+        if self.stop:
+            raise RuntimeError("412")
 
     async def execute(self):
         count = len(self.jobs)
-        workers = 2 if count > 3 else min(count, 1)
-        log.info("待下载 %d 条投稿，同时最多 %d 条", count, workers)
+        log.info("待下载 %d 条投稿，同平台逐条下载", count)
         jobs = iter(self.jobs)
 
         async def worker():
@@ -714,7 +762,7 @@ class DownloadBatch:
 
         token = active_batch.set(self)
         try:
-            await asyncio.gather(*(worker() for _ in range(workers)))
+            await worker()
         finally:
             active_batch.reset(token)
         if self.stop:
@@ -724,12 +772,12 @@ class DownloadBatch:
 async def pause():
     batch = active_batch.get()
     if batch is None:
-        await asyncio.sleep(random.uniform(3, 8))
+        await pacing.bili.interval()
         return
     async with batch.access:
         if batch.stop:
             raise RuntimeError("412")
-        await asyncio.sleep(random.uniform(3, 8))
+        await pacing.bili.interval()
         if batch.stop:
             raise RuntimeError("412")
 
@@ -801,10 +849,10 @@ async def cover(url, dst):
 
 
 def reason(e):
-    msg = str(e)
     code = getattr(e, "code", None)
-    if "412" in msg or code in (-352, -412):
-        return "风控 412 / -352"
+    if pacing.limited(e):
+        pacing.bili.suspend()
+        return "风控，暂停本平台 30–60 分钟"
     if isinstance(e, OSError):
         return f"文件系统错误 {e.errno}"
     return type(e).__name__ + (f" ({code})" if code else "")
@@ -814,6 +862,88 @@ def exists(p):
     return p.is_file() and p.stat().st_size > 0
 
 
+retry_after = {}
+
+
+async def retry_downloads():
+    """Retry interrupted files without refreshing every subscription."""
+    global task
+    now = time.monotonic()
+    for gate in (pacing.bili, pacing.dy, pacing.yt):
+        due, delay = retry_after.get(gate, (0, 60))
+        if now < max(due, gate.until):
+            continue
+        if gate is pacing.bili:
+            if busy() or quick_tasks:
+                continue
+            pending = bool(sql("select 1 from kv where key like 'transfer:%' limit 1"))
+            if pending:
+                task = asyncio.create_task(resume_transfers(None))
+        elif gate is pacing.dy:
+            if (
+                os.getenv("WITH_DOUYIN") != "1"
+                or douyin.busy()
+                or douyin.pending
+                or not (douyin.folder / "library.sqlite").is_file()
+            ):
+                continue
+            account = (douyin.get("session") or {}).get("me", {}).get("uid")
+            pending = bool(
+                account
+                and douyin.sql(
+                    "select 1 from settings where k like 'transfer:%' limit 1"
+                )
+                and any(douyin.unfinished(account))
+            )
+            if pending:
+                douyin.pending["resume"] = account
+                douyin.drain_pending()
+        else:
+            if os.getenv("WITH_CHANNELS") != "1" or channels.busy():
+                continue
+            pending = channels.resume_downloads()
+        if pending:
+            retry_after[gate] = (now + delay, min(delay * 2, 1800))
+        else:
+            retry_after.pop(gate, None)
+
+
+async def resume_transfers(previous):
+    if previous:
+        await previous
+    for row in sql("select key,value from kv where key like 'transfer:%'"):
+        bv = row["key"].split(":", 1)[1]
+        item = json.loads(row["value"])
+        if blocked(bv) or bv in get("paused_videos", []):
+            continue
+        uid = item.get("uid")
+        if uid and not any(s["enabled"] and s["uid"] == uid for s in subscriptions()):
+            continue
+        ep = item["episode"]
+        episode = (Path(ep[0]), ep[1]) if ep else None
+        target = Path(item["target"])
+        if not target.resolve().is_relative_to(root):
+            continue
+        try:
+            await process(
+                bv,
+                target,
+                cred(),
+                config(),
+                set(),
+                uid=uid,
+                source=item["source"],
+                episode=episode,
+            )
+            if complete(bv):
+                sql("delete from kv where key=?", (row["key"],))
+        except Exception as exc:
+            log.warning("%s 恢复下载失败 %s", bv, reason(exc))
+            if pacing.limited(exc):
+                break
+
+
+@pacing.bili.serial
 async def part(v, info, p, target, cfg, archive=None):
     bv, cid, n = info["bvid"], p["cid"], p["page"]
     folder, stem = names(info, p)
@@ -926,17 +1056,36 @@ async def part(v, info, p, target, cfg, archive=None):
                 if f == movie:
                     extra = (
                         info.get("episode_id"),
-                        p.get("duration") or info.get("duration") or 0,
+                        p.get("duration")
+                        or (info.get("duration") if len(info["pages"]) == 1 else 0)
+                        or 0,
                         info.get("_approved", False),
                         cfg.large_gib,
                     )
-                    async with slots:
+                    async with pacing.bili.transfer():
                         if denied(info):
                             record("黑名单已阻止下载")
                             return
-                        await asyncio.to_thread(
-                            download, bv, n, movie, cookies, cfg.codec, *extra
+                        ep = info.get("_episode")
+                        put(
+                            "transfer:" + bv,
+                            dict(
+                                target=str(target),
+                                source=info.get("_source", "sub"),
+                                uid=info.get("_uid"),
+                                episode=[str(ep[0]), ep[1]] if ep else None,
+                            ),
                         )
+                        worker = asyncio.create_task(
+                            asyncio.to_thread(
+                                download, bv, n, movie, cookies, cfg.codec, *extra, cid
+                            )
+                        )
+                        try:
+                            await asyncio.shield(worker)
+                        except asyncio.CancelledError:
+                            await worker
+                            raise
                     record("处理中")
                 elif f == xml:
                     await fetch_xml(
@@ -983,11 +1132,14 @@ async def part(v, info, p, target, cfg, archive=None):
     if not info.get("episode_id") and key[0] == bv:
         stamp_media(movie, info.get("pubdate"))
     record(" / ".join(errors))
+    if complete(bv):
+        sql("delete from kv where key=?", ("transfer:" + bv,))
     log.info("%s P%02d · %s", bv, n, " / ".join(errors) or "已完成")
     if stop:
         raise RuntimeError("412")
 
 
+@pacing.bili.serial
 async def fetch_xml(v, cid, xml, make_ass, segments="", mode="similar"):
     if segments:
         manifest = json.loads(segments)
@@ -1608,7 +1760,7 @@ async def process_locked(
                 return
             await part(v, {**info, "pages": pages[:1]}, pages[0], target, cfg, archive)
             return
-        info.update(_source=source, _episode=episode)
+        info.update(_source=source, _episode=episode, _uid=uid)
         if missing_media(pages) and check_size(bv, info, source, cfg, archive, episode):
             return
         job = partial(download_post, v, info, target, cfg, archive)
@@ -1921,6 +2073,7 @@ async def direct(req: Direct):
 
     async def start_video():
         try:
+            await pause()
             v = video.Video(bvid=bv, credential=c)
             info = await v.get_info()
             if denied(info):

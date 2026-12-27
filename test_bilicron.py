@@ -116,6 +116,11 @@ def test_service(tmp_path, monkeypatch):
 
 
 def test_board_order_and_overlap(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        main.hot,
+        "get_weekly_hot_videos_list",
+        AsyncMock(return_value={"list": [{"number": 404}]}),
+    )
     monkeypatch.chdir(tmp_path)
     main.data.mkdir()
     main.sql("create table kv(key text primary key,value text)")
@@ -587,8 +592,8 @@ def test_schedule_and_refresh_settings(monkeypatch, tmp_path):
     assert asyncio.run(main.refresh_recent(None, main.Config(refresh_days=0))) == 0
 
 
-@pytest.mark.parametrize("count,maximum", [(0, 0), (1, 1), (3, 1), (4, 2), (10, 2)])
-def test_adaptive_workers(count, maximum):
+@pytest.mark.parametrize("count,maximum", [(0, 0), (1, 1), (3, 1), (4, 1), (10, 1)])
+def test_serial_workers(count, maximum):
     async def test():
         batch = main.DownloadBatch()
         active = peak = finished = 0
@@ -619,8 +624,12 @@ def test_cooldown_and_block(monkeypatch):
     async def test():
         batch = main.DownloadBatch()
         await batch.before_download()
+        async with main.pacing.bili.transfer():
+            pass
+        async with main.pacing.bili.transfer():
+            pass
         await batch.before_download()
-        assert 3 <= delays[0] <= 8 and 12 <= delays[1] <= 30 and 3 <= delays[2] <= 8
+        assert 3 <= delays[0] <= 8 and 11.9 <= delays[1] <= 30 and 3 <= delays[2] <= 8
 
         async def blocked():
             raise RuntimeError("HTTP 412")

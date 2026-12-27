@@ -2,6 +2,10 @@
 !Dockerfile
 !requirements.txt
 !main.py
+!douyin.py
+!channels.py
+!creator_rules.py
+!pacing.py
 !feeds.py
 !media.py
 !index.html

@@ -378,6 +378,10 @@
     </div>
   </header>
   <main>
+    <p id="cooling" class="pink" role="status" hidden></p>
+    <button id="dyAlert" class="primary" hidden onclick="tab(6)">
+      抖音热榜等待手动验证，点击处理
+    </button>
     <div class="stats">
       <div>
         <small>任务状态</small><strong class="green" id="status">连接中</strong>
@@ -391,7 +395,9 @@
     <nav>
       <button class="on">订阅管理</button><button>下载记录</button
       ><button>下载设置</button><button>账号绑定</button
-      ><button>资源清理</button> <button>黑名单</button>
+      ><button>资源清理</button> <button>黑名单</button
+      ><button id="dyTab" hidden>抖音</button
+      ><button id="chTab" hidden>频道追更</button>
     </nav>
     <section>
       <article>
@@ -596,8 +602,8 @@
               /><small>默认 7 天。填 0 仅在下载视频时获取弹幕。</small></label
             >
             <small class="wide"
-              >默认北京时间 0、4、8、12、16、20 点检查。1–3 条串行，4
-              条及以上最多同时下载 2 条。</small
+              >三个平台共用检查时间。默认每 4
+              小时一次，同平台逐条下载，不同平台可并行。</small
             >
             <label
               >仅下载此日期之后的投稿<input name="after" type="date" /></label
@@ -838,6 +844,161 @@
         </form>
       </article>
     </section>
+    <section hidden id="dyPanel">
+      <article>
+        <div class="row">
+          <h2>抖音账号</h2>
+          <strong id="dyProfile"></strong>
+          <button data-dy="qr">扫码登录</button>
+          <button data-dy="check">检测登录</button>
+          <button data-dy="logout">解除绑定</button>
+        </div>
+        <p id="dyStatus" role="status"></p>
+        <button data-dy="manual_board" id="dyHotNow">单次检查抖音热榜</button>
+        <div id="dyChallenge" hidden>
+          <p>请在下图中手动拖动或点选，验证通过后自动继续。剩余 <span id="dySeconds"></span> 秒</p>
+          <img id="dyPuzzle" draggable="false" alt="抖音手动验证区"
+               style="display:block;max-width:100%;touch-action:none;user-select:none;cursor:grab" />
+          <button data-dy="cancel">取消抖音任务及排队检查</button>
+        </div>
+        <img id="dyQr" hidden width="210" alt="请用抖音扫码" />
+        <details>
+          <summary>使用 Cookie 登录</summary>
+          <p>
+            仅粘贴自己的抖音网页 Cookie 或抖音 Netscape
+            文件内容。请使用可信内网并设置管理密码。
+          </p>
+          <textarea
+            id="dyCookie"
+            autocomplete="off"
+            placeholder="粘贴后点击验证，凭证保存在本机"
+          ></textarea>
+          <button id="dyLogin">验证并保存</button>
+        </details>
+      </article>
+      <article>
+        <div class="row">
+          <h2>作者订阅</h2>
+          <button data-dy="sync">同步我的关注</button>
+          <input
+            id="dyUid"
+            placeholder="www.douyin.com/user/… 主页链接或 sec_uid"
+          />
+          <button id="dyAdd">添加并设置规则</button>
+        </div>
+        <small>新同步的关注默认关闭。勾选后立即检查，取消勾选保留文件。</small>
+        <input id="dySearch" placeholder="搜索作者或 ID" />
+        <div id="dyAuthors" class="scroll" style="max-height: 52vh"></div>
+      </article>
+      <article>
+        <div class="row">
+          <h2>自动追更</h2>
+          <button data-dy="run" class="primary">立即检查并下载</button
+          ><button data-dy="cancel">取消任务及排队检查</button>
+        </div>
+        <form id="dyOptions">
+          <div class="row">
+            <label><input name="enabled" type="checkbox" />开启定时任务</label>
+            <label><input name="sync" type="checkbox" />同步关注</label>
+            <label><input name="favorite" type="checkbox" />收藏</label>
+            <label><input name="like" type="checkbox" />喜欢</label>
+            <label><input name="hot" type="checkbox" />热搜相关视频</label>
+          </div>
+          <div class="row">
+            <label
+              >每位作者、收藏、喜欢各取最近 N 条<input
+                name="limit"
+                type="number"
+                required
+                min="1"
+                max="50"
+            /></label>
+            <label
+              >热搜前 N 词<input
+                name="topics"
+                type="number"
+                required
+                min="1"
+                max="20"
+            /></label>
+            <button class="primary">保存抖音设置</button>
+          </div>
+        </form>
+        <small
+          >按下载设置中的 Cron 检查，热搜每天 10
+          点按词搜索，各取首条视频。手动检查使用已保存设置。仅处理视频，跳过图文。</small
+        >
+      </article>
+      <article>
+        <h2>抖音下载和清理 · 最近 200 条</h2>
+        <div id="dyHistory"></div>
+      </article>
+    </section>
+    <section id="channelPanel" hidden>
+      <article>
+        <div class="row">
+          <h2>YouTube 频道追更</h2>
+          <button id="chSync" hidden>同步我的订阅</button>
+          <button id="chNow">立即检查更新</button>
+        </div>
+        <details>
+          <summary>YouTube 网络代理</summary>
+          <p>仅用于 YouTube。支持 HTTP、HTTPS、SOCKS5，留空保存恢复直连。请勿填写账号密码。</p>
+          <div class="row">
+            <input id="ytProxy" aria-label="YouTube 代理地址" maxlength="512" placeholder="http://proxy.example:8080" />
+            <button id="ytTest">测试连接</button>
+            <button id="ytSave">保存代理</button>
+          </div>
+          <small id="ytResult" role="status"></small>
+        </details>
+        <details>
+          <summary id="ytLoginState">YouTube 账号</summary>
+          <small
+            >公开频道无需登录。同步订阅时，请在可信网络下导入自己的
+            Cookie。凭证仅保存在本机。</small
+          >
+          <textarea
+            id="ytCookie"
+            autocomplete="off"
+            placeholder="粘贴 YouTube Cookie 或 Netscape 文件内容"
+          ></textarea>
+          <div class="row">
+            <button data-yt="login">验证并保存</button
+            ><button data-yt="check">检测登录</button
+            ><button data-yt="logout">解除绑定</button>
+          </div>
+        </details>
+        <form id="chForm" class="row">
+          <label style="flex: 1"
+            >作者主页<input
+              required
+              name="link"
+              placeholder="YouTube @账号、频道链接或频道 ID"
+          /></label>
+          <label
+            >首次最近 N 条<input
+              type="number"
+              min="1"
+              max="15"
+              required
+              name="limit"
+              value="1"
+          /></label>
+          <button class="primary">添加并设置规则</button>
+        </form>
+        <small
+          >按下载设置中的 Cron
+          检查公开投稿。取消勾选可暂停追更，已下载的文件会保留。</small
+        >
+        <p id="chStatus" role="status"></p>
+        <input id="chSearch" placeholder="搜索频道或 ID" />
+        <div id="chRows" class="scroll" style="max-height: 52vh"></div>
+      </article>
+      <article>
+        <h2>YouTube 下载和清理 · 最近 200 条</h2>
+        <div id="chHistory"></div>
+      </article>
+    </section>
     <article>
       <div class="row">
         <h2>运行日志</h2>
@@ -849,6 +1010,57 @@
       BiliCron　/　Asia/Shanghai　·　请求间隔 3–8 秒　·　下载冷却 12–30 秒
     </footer>
   </main>
+  <dialog id="creatorDlg">
+    <form id="creatorForm">
+      <div class="row">
+        <h2 id="creatorName" style="overflow-wrap: anywhere">作者规则</h2>
+        <button type="button" onclick="$('creatorDlg').close()">关闭</button>
+      </div>
+      <div class="grid">
+        <label
+          >首次最近 N 条<input
+            name="limit"
+            min="1"
+            type="number"
+            placeholder="留空继承"
+        /></label>
+        <label>仅下载此日期之后<input name="after" type="date" /></label>
+        <label class="wide"
+          >存储子目录<input
+            name="subdir"
+            placeholder="默认使用作者名，仅影响后续文件"
+        /></label>
+        <label id="ytMode" class="wide"
+          >投稿类型<select name="mode">
+            <option value="all">全部投稿</option>
+            <option value="videos">普通视频（不含 Shorts）</option>
+            <option value="shorts">仅 Shorts</option>
+          </select></label
+        >
+        <label class="wide"
+          >标题排除词<textarea
+            name="exclude"
+            placeholder="每行一个，包含任一即跳过"
+          ></textarea>
+        </label>
+        <label class="wide"
+          ><input name="blocked" type="checkbox" />拉黑此作者，停止下载</label
+        >
+        <label class="wide"
+          >自动清理 · 保留最新 N 条，0 关闭<input
+            name="keep"
+            type="number"
+            required
+            min="0"
+            max="100000"
+        /></label>
+        <small class="wide"
+          >首次条数仅决定首次获取范围。修改规则不回补历史。清理按投稿时间永久删除超出条数的已登记视频，并阻止重下。</small
+        >
+      </div>
+      <button id="saveCreator" class="primary">保存规则</button>
+    </form>
+  </dialog>
   <dialog id="dlg">
     <form id="sub">
       <div class="row">
@@ -912,8 +1124,16 @@
       first = true;
     function tab(n) {
       if (n === 4) loadDisk();
+      if (n !== 6) {
+        clearTimeout(dyTimer);
+        dyRequest++;
+        showPuzzle(null);
+      }
+      if (n === 7) channelLoad();
       all("section").forEach((v, i) => (v.hidden = i !== n));
       all("nav button").forEach((v, i) => v.classList.toggle("on", i === n));
+      $("dyAlert").hidden = !state?.dy_verification || n === 6;
+      if (n === 6) dyLoad(true);
     }
     all("nav button").forEach((v, i) => (v.onclick = () => tab(i)));
     function notify(s) {
@@ -945,6 +1165,353 @@
       return r.json();
     }
     window.onunhandledrejection = (e) => notify(e.reason.message);
+    let dyTimer, dyAccount, dyRequest = 0;
+    let channelTimer;
+    function openCreator(site, uid, name, rule, add = false) {
+      const yt = site === "channels",
+        form = $("creatorForm");
+      $("creatorName").textContent = name;
+      $("ytMode").hidden = !yt;
+      form.elements.limit.max = yt ? 15 : 50;
+      form.elements.limit.disabled = !add;
+      fill(form, { mode: "all", keep: 0, ...rule });
+      $("saveCreator").textContent = add ? "保存并立即检查" : "保存规则";
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const obj = read(form);
+        if (
+          +obj.keep &&
+          !confirm(
+            "启用后，仅保留最近 " +
+              obj.keep +
+              " 条，超出的已登记视频将从硬盘永久删除。确定吗？",
+          )
+        )
+          return;
+        if (add) {
+          if (yt)
+            await api("channels/subscribe", {
+              link: uid,
+              limit: +obj.limit || 1,
+              rule: obj,
+            });
+          else await api("douyin/author", { uid, enabled: true, rule: obj });
+        } else await api(site + "/rule", { uid, rule: obj, confirm: true });
+        $("creatorDlg").close();
+        if (yt) channelLoad();
+        else dyLoad();
+      };
+      $("creatorDlg").showModal();
+    }
+    function creatorRow(site, d, key, name, label) {
+      const wrap = document.createElement("div"),
+        edit = document.createElement("button");
+      const r = d.rules[key] || {};
+      wrap.className = "row";
+      wrap.dataset.key = (key + " " + name).toLowerCase();
+      label.style.flex = "1";
+      edit.textContent = r.blocked
+        ? "已拉黑 · 编辑"
+        : r.keep
+          ? "保留 " + r.keep + " 条 · 编辑"
+          : "编辑规则";
+      edit.disabled = d.running;
+      edit.onclick = () => openCreator(site, key, name, r);
+      wrap.append(label, edit);
+      return wrap;
+    }
+    function searchCreators(prefix) {
+      const term = $(prefix + "Search")
+        .value.trim()
+        .toLowerCase();
+      for (const row of $(prefix === "dy" ? "dyAuthors" : "chRows").children)
+        row.hidden = !row.dataset.key.includes(term);
+    }
+    for (const prefix of ["dy", "ch"])
+      $(prefix + "Search").oninput = () => searchCreators(prefix);
+    function creatorHistory(site, rows, running) {
+      const yt = site === "channels";
+      $(yt ? "chHistory" : "dyHistory").replaceChildren(
+        ...rows.map((v) => {
+          const box = document.createElement("div"),
+            title = document.createElement("div"),
+            path = document.createElement("small");
+          box.className = "row";
+          title.style.cssText = "flex:1;min-width:0;overflow-wrap:anywhere";
+          title.textContent = v.status + " · " + v.title;
+          path.textContent =
+            v.path ||
+            (v.status.startsWith("待确认") ? "等待手动确认" : "下次检查时重试");
+          title.append(document.createElement("br"), path);
+          box.append(title);
+          if (v.status.startsWith("待确认")) {
+            const ok = document.createElement("button");
+            ok.textContent = "批准大任务";
+            ok.disabled = running;
+            ok.onclick = async () => {
+              if (
+                !confirm(
+                  v.title + "\n" + v.status + "\n允许下次检查时下载此大文件？",
+                )
+              )
+                return;
+              await api(site + "/approve", { id: v.id, confirm: true });
+              if (yt) channelLoad();
+              else dyLoad();
+            };
+            box.append(ok);
+          }
+          if (v.status === "完成") {
+            const del = document.createElement("button");
+            del.textContent = "删除并阻止重下";
+            del.className = "pink";
+            del.disabled = running;
+            del.onclick = async () => {
+              if (!confirm("永久删除此视频并阻止重下？\n" + v.path)) return;
+              await api(site + "/remove", { id: v.id, confirm: true });
+              if (yt) channelLoad();
+              else dyLoad();
+            };
+            box.append(del);
+          }
+          return box;
+        }),
+      );
+    }
+    all("[data-yt]").forEach(
+      (b) =>
+        (b.onclick = async () => {
+          const cookie = $("ytCookie").value.trim();
+          $("ytCookie").value = "";
+          notify(
+            await api("channels/account/" + b.dataset.yt, {
+              cookie: b.dataset.yt === "login" ? cookie : "",
+            }),
+          );
+          channelLoad();
+        }),
+    );
+    async function channelLoad() {
+      clearTimeout(channelTimer);
+      try {
+        const d = await api("channels/state");
+        $("ytLoginState").textContent = d.bound
+          ? "YouTube 账号 · 已保存凭证"
+          : "YouTube 账号 · 未绑定";
+        $("chSync").hidden = !d.bound;
+        $("chSync").disabled = d.running;
+        $("chStatus").textContent = d.message;
+        $("chRows").replaceChildren(
+          ...d.creators.map((c) => {
+            const label = document.createElement("label"),
+              cb = document.createElement("input");
+            label.className = "row";
+            cb.type = "checkbox";
+            cb.checked = !!c.enabled;
+            cb.disabled = d.running;
+            cb.onchange = async () => {
+              await api(
+                "channels/toggle?k=" +
+                  encodeURIComponent(c.k) +
+                  "&enabled=" +
+                  cb.checked,
+                {},
+              );
+              channelLoad();
+            };
+            label.append(
+              cb,
+              c.name +
+                " · " +
+                "YouTube" +
+                " · 最近投稿 " +
+                (c.latest
+                  ? new Date(c.latest * 1000).toLocaleDateString()
+                  : "未检查") +
+                " · 已下载 " +
+                c.total +
+                " 条 · " +
+                c.last,
+            );
+            return creatorRow("channels", d, c.k, c.name, label);
+          }),
+        );
+        searchCreators("ch");
+        creatorHistory("channels", d.history, d.running);
+        if (d.running && !$("channelPanel").hidden)
+          channelTimer = setTimeout(channelLoad, 2000);
+      } catch (e) {
+        $("chStatus").textContent = e.message;
+      }
+    }
+    $("ytProxy").closest("details").ontoggle = async (e) => {
+      if (!e.target.open) return;
+      const input = $("ytProxy");
+      input.disabled = true;
+      try {
+        input.value = (await api("channels/proxy")).address;
+        $("ytResult").textContent = input.value ? "当前使用代理" : "当前直连";
+      } finally { input.disabled = false; }
+    };
+    for (const [id, action] of [["ytTest", "test"], ["ytSave", "save"]]) {
+      $(id).onclick = async () => {
+        if ($("ytProxy").disabled) return;
+        $("ytTest").disabled = $("ytSave").disabled = $("ytProxy").disabled = true;
+        $("ytResult").textContent = "处理中…";
+        try {
+          $("ytResult").textContent = await api("channels/proxy/" + action, {
+            address: $("ytProxy").value.trim()
+          });
+        } catch (err) { $("ytResult").textContent = err.message; }
+        finally { $("ytTest").disabled = $("ytSave").disabled = $("ytProxy").disabled = false; }
+      };
+    }
+    $("chSync").onclick = async () => {
+      $("chSync").disabled = true;
+      try {
+        const n = await api("channels/sync", {});
+        notify("已同步 " + n + " 个频道，新频道默认停用，勾选后下载最新 1 条");
+      } finally {
+        channelLoad();
+      }
+    };
+    $("chForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const v = read(e.target);
+      openCreator(
+        "channels",
+        v.link.trim(),
+        "YouTube 订阅规则",
+        { limit: v.limit },
+        true,
+      );
+    };
+    $("chNow").onclick = async () => {
+      await api("channels/run", {});
+      channelLoad();
+    };
+    let puzzleSession = null;
+    const puzzleImage = $("dyPuzzle");
+    function showPuzzle(v) {
+      $("dyChallenge").hidden = !v;
+      if (!v) {
+        puzzleSession = null;
+        puzzleImage.removeAttribute("src");
+        return;
+      }
+      $("dySeconds").textContent = v.seconds;
+      if (puzzleSession?.token === v.token) return;
+      puzzleImage.removeAttribute("src");
+      const session = puzzleSession = { token: v.token, pointer: null, queue: [] };
+      async function frame() {
+        if (puzzleSession !== session) return;
+        try {
+          const jpeg = await api("douyin/verify", { token: v.token, event: "frame" });
+          if (puzzleSession === session) puzzleImage.src = "data:image/jpeg;base64," + jpeg;
+        } catch { /* The main status poll closes the panel after verification. */ }
+        if (puzzleSession === session)
+          setTimeout(frame, session.pointer === null ? 550 : 75);
+      }
+      frame();
+    }
+    async function sendPuzzle(s) {
+      if (s.sending) return;
+      s.sending = true;
+      try {
+        while (s.queue.length && s === puzzleSession)
+          await api("douyin/verify", s.queue.shift());
+      } catch (err) {
+        s.queue.length = 0;
+        $("dyStatus").textContent = err.message;
+      } finally { s.sending = false; }
+    }
+    for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) {
+      puzzleImage.addEventListener(type, e => {
+        const s = puzzleSession;
+        if (!s || !puzzleImage.naturalWidth) return;
+        const event = type === "pointercancel" ? "up" : type.slice(7);
+        if (event === "down") {
+          if (s.pointer !== null || e.button !== 0) return;
+          puzzleImage.setPointerCapture(e.pointerId);
+          s.pointer = e.pointerId;
+        } else if (s.pointer !== e.pointerId) return;
+        e.preventDefault();
+        if (event === "up") s.pointer = null;
+        const r = puzzleImage.getBoundingClientRect();
+        const unit = n => Math.max(0, Math.min(1, n));
+        if (event === "move" && s.queue.at(-1)?.event === "move") s.queue.pop();
+        s.queue.push({ token: s.token, event, x: unit((e.clientX-r.left)/r.width),
+                       y: unit((e.clientY-r.top)/r.height) });
+        sendPuzzle(s);
+      });
+    }
+    async function dyLoad(reset = false) {
+      const request = ++dyRequest;
+      clearTimeout(dyTimer);
+      try {
+        const d = await api("douyin/state");
+        if (request !== dyRequest || $("dyPanel").hidden) return;
+        $("dyProfile").textContent = d.profile.name || "未登录";
+        $("dyStatus").textContent = d.status + (d.queued?.length
+          ? " · 已排队 " + d.queued.join("、") : "");
+        $("dyHotNow").disabled = d.running;
+        showPuzzle(d.verification);
+        $("dyQr").hidden = !d.qr;
+        if (d.qr) $("dyQr").src = "data:image/png;base64," + d.qr;
+        else $("dyQr").removeAttribute("src");
+        if (reset || dyAccount !== d.profile.uid)
+          fill($("dyOptions"), d.options);
+        dyAccount = d.profile.uid;
+        $("dyAuthors").replaceChildren(
+          ...d.authors.map((u) => {
+            const label = document.createElement("label"),
+              cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.checked = !!u.enabled;
+            cb.disabled = d.running;
+            cb.onchange = () =>
+              dyPost("author", { uid: u.uid, enabled: cb.checked });
+            label.className = "row";
+            label.append(cb, u.name);
+            label.title = u.uid;
+            return creatorRow("douyin", d, u.uid, u.name, label);
+          }),
+        );
+        searchCreators("dy");
+        creatorHistory("douyin", d.history, d.running);
+        if (!$("dyPanel").hidden)
+          dyTimer = setTimeout(() => dyLoad(), d.running ? 2000 : 15000);
+      } catch (err) {
+        if (request !== dyRequest || $("dyPanel").hidden) return;
+        $("dyStatus").textContent = err.message;
+        dyTimer = setTimeout(() => dyLoad(), 5000);
+      }
+    }
+    async function dyPost(path, data = {}) {
+      try {
+        await api("douyin/" + path, data);
+        if (path === "options") notify("抖音设置已保存");
+      } finally {
+        await dyLoad();
+      }
+    }
+    all("[data-dy]").forEach(
+      (b) => (b.onclick = () => dyPost("action/" + b.dataset.dy)),
+    );
+    $("dyOptions").onsubmit = (e) => {
+      e.preventDefault();
+      dyPost("options", read(e.target));
+    };
+    $("dyAdd").onclick = () => {
+      const uid = $("dyUid").value.trim();
+      if (!uid) return notify("请先填写作者主页");
+      openCreator("douyin", uid, "抖音订阅规则", {}, true);
+    };
+    $("dyLogin").onclick = () => {
+      const cookie = $("dyCookie").value.trim();
+      $("dyCookie").value = "";
+      return dyPost("login", { cookie });
+    };
     function fill(form, obj) {
       for (let el of form.elements)
         if (el.name) {
@@ -1193,6 +1760,19 @@
     $("search").oninput = render;
     async function refresh() {
       state = await api("state");
+      const waiting = Object.entries(state.cooling || {})
+        .filter(([, seconds]) => seconds > 0)
+        .map(
+          ([platform, seconds]) =>
+            platform + " 暂停约 " + Math.ceil(seconds / 60) + " 分钟",
+        );
+      $("cooling").hidden = !waiting.length;
+      $("cooling").textContent = waiting.join(" · ");
+      $("dyTab").hidden = !state.dy_enabled;
+      $("dyAlert").hidden = !state.dy_verification || !$("dyPanel").hidden;
+      $("dyTab").textContent = state.dy_verification ? "抖音 · 待验证" : "抖音";
+      document.title = state.dy_verification ? "【抖音待验证】BiliCron" : "BiliCron · 下载管理";
+      $("chTab").hidden = !state.channels_enabled;
       let p = state.profile,
         c = state.counts;
       if (first) {

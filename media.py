@@ -1,9 +1,12 @@
 import errno
+import hashlib
+import json
+import shutil
+from contextlib import contextmanager
 import logging
 import os
 import random
 import re
-import secrets
 import struct
 import subprocess
 import unicodedata
@@ -197,6 +200,26 @@ def stream_size(streams, seconds):
     )
 
 
+@contextmanager
+def partial_dir(parent, platform, *identity):
+    """Keep partial streams on the destination volume until publication succeeds."""
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
+    folder = Path(parent) / (".bilicron-" + platform + "-" + key)
+    folder.mkdir(mode=0o700, exist_ok=True)
+    if folder.is_symlink() or any(p.is_symlink() for p in folder.rglob("*")):
+        raise ValueError("续传目录包含链接")
+    try:
+        yield folder
+    except BaseException:
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+        raise
+    else:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def download(
     bv,
     page,
@@ -207,6 +230,7 @@ def download(
     expected=0,
     approved=False,
     large_gib=DEFAULT_LARGE_GIB,
+    cid=None,
 ):
     blocked = 0
 
@@ -219,15 +243,39 @@ def download(
             raise LargeStream(size)
         return iter(streams)
 
-    folder = dest.parent
-    prefix = ".bilicron-" + secrets.token_hex(10) + "-"
+    with partial_dir(dest.parent, "bili", bv, page, cid, episode_id, codec) as folder:
+        _download_streams(
+            folder,
+            dest,
+            cookies,
+            checked_formats,
+            bv,
+            page,
+            episode_id,
+            expected,
+            lambda: blocked,
+        )
+
+
+def _download_streams(
+    folder, dest, cookies, checked_formats, bv, page, episode_id, expected, blocked_size
+):
+    prefix = "stream-"
     try:
         opts = dict(
             noplaylist=True,
+            continuedl=True,
+            nopart=False,
+            skip_unavailable_fragments=False,
             quiet=True,
             logger=Quiet(),
             socket_timeout=40,
-            retries=3,
+            retries=1,
+            fragment_retries=1,
+            retry_sleep_functions={
+                "http": lambda _: random.uniform(12, 30),
+                "fragment": lambda _: random.uniform(12, 30),
+            },
             concurrent_fragment_downloads=1,
             sleep_interval_requests=random.uniform(1, 3),
             format=checked_formats,
@@ -247,9 +295,20 @@ def download(
                 download=True,
             )
             files = [x["filepath"] for x in info["requested_downloads"]]
+            for stream in info["requested_downloads"]:
+                size = stream.get("filesize")
+                path = Path(stream["filepath"])
+                if (
+                    size
+                    and stream.get("protocol") in ("http", "https")
+                    and path.stat().st_size != size
+                ):
+                    if path.parent == folder and path.name.startswith(prefix):
+                        path.unlink()
+                    raise ValueError("流文件大小不符，下次仅重试异常流")
         out = folder / (prefix + "final" + dest.suffix)
         mux(files, out)
-        if episode_id:
+        if expected:
             actual = float(
                 subprocess.check_output(
                     [
@@ -266,16 +325,12 @@ def download(
                 )
             )
             if abs(actual - expected) > max(2, expected * 0.02):
-                raise ValueError("剧集时长异常")
+                raise ValueError("视频时长与投稿不一致，暂不归档")
         out.replace(dest)
     except Exception:
-        if blocked:
-            raise LargeStream(blocked) from None
+        if blocked_size():
+            raise LargeStream(blocked_size()) from None
         raise
-    finally:
-        for f in folder.glob(prefix + "*"):
-            if f.is_file():
-                f.unlink(missing_ok=True)
 
 
 def publication_suffix(ts):

@@ -1,0 +1,14 @@
+services:
+  bilicron:
+    build:
+      context: .
+      args:
+        WITH_CHANNELS: "1"
+        WITH_DOUYIN: "1"
+    environment:
+      CHANNELS_ROOT: /channels
+      DOUYIN_ROOT: /douyin
+      HOME: /tmp
+    volumes:
+      - ${CHANNELS_DIR:-./channel-downloads}:/channels
+      - ${DOUYIN_DIR:-./douyin-downloads}:/douyin

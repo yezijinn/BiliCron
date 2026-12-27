@@ -17,3 +17,13 @@ cookies.*
 *.pyc
 release/
 /doc/
+/channel-downloads/
+/douyin-downloads/
+*.sqlite*
+*.proxy
+*.part
+*.ytdl
+.bilicron-*/
+*.cookies.*
+*.pem
+*.key
