@@ -1,6 +1,7 @@
 """Public creator feeds, isolated from both account integrations."""
 
 import asyncio
+import notifications
 import http.cookiejar
 import json
 import os
@@ -28,7 +29,7 @@ async def delay():
     await pacing.yt.interval()
 
 
-from media import clean, publication_suffix, stamp_file, partial_dir
+from media import clean, publication_prefix, stamp_file, partial_dir
 
 router = APIRouter(prefix="/channels")
 dbfile = Path("data/channels.sqlite")
@@ -102,6 +103,7 @@ class Creator(BaseModel):
     link: str = Field(min_length=1, max_length=512)
     limit: int = Field(1, ge=1, le=15)
     rule: rules.Rule | None = None
+    confirm: bool = False
 
 
 def query(q, *args):
@@ -251,7 +253,7 @@ async def download(k, name, vid, title, ts):
     if base.resolve() != base:
         raise Problem("存储目录异常")
     base.mkdir(parents=True, exist_ok=True)
-    dst = base / (clean(title) + "_" + publication_suffix(ts) + ".mkv")
+    dst = base / (publication_prefix(ts) + "_" + clean(title) + ".mkv")
     with partial_dir(base, "yt", k, vid) as cache:
         file = cache / "clip.mkv"
         if not file.is_file():
@@ -415,8 +417,8 @@ async def run(creator=None, resume=False):
             k = await resolve(creator.link)
             await delay()
             name, entries = await read_feed(k)
-            if creator.rule and not query("select 1 from creators where k=?", k):
-                lib.change(rules.Change(uid=k, rule=creator.rule))
+            if not query("select 1 from creators where k=?", k):
+                lib.initialize(k, creator.rule, creator.confirm)
             enqueue(k, name, creator.limit, entries)
             query("update creators set enabled=1 where k=?", k)
             rows = [dict(k=k, name=name, n=creator.limit)]
@@ -468,11 +470,13 @@ async def run(creator=None, resume=False):
                             k,
                             v["id"],
                         )
+                        notifications.event("digest", "YouTube", v["id"], v["title"])
                         successful += 1
                     except rules.Large as ex:
                         lib.record(v["id"], k, v["title"], v["ts"], status=str(ex))
                         errors_here += 1
                     except Exception as ex:
+                        notifications.event("failure", "YouTube", v["id"], v["title"])
                         if pacing.limited(ex):
                             pacing.yt.suspend()
                             pacing.yt.check()
@@ -727,6 +731,8 @@ async def check():
 async def toggle(k: str, enabled: bool):
     if busy():
         raise HTTPException(409, "请等当前追更任务完成")
+    if enabled and query("select 1 from creators where k=? and latest=0", k):
+        library().initialize(k)
     query("update creators set enabled=? where k=?", int(enabled), k)
     if enabled and query("select 1 from creators where k=? and latest=0", k):
         return start(Creator(link=k[3:], limit=1))

@@ -151,7 +151,7 @@ def test_youtube_interrupted_after_link(tmp_path, monkeypatch):
     )
     base = tmp_path / "YouTube" / "creator"
     base.mkdir(parents=True)
-    dest = base / ("movie_" + media.publication_suffix(1800000000) + ".mkv")
+    dest = base / (media.publication_prefix(1800000000) + "_movie" + ".mkv")
     with pytest.raises(InterruptedError):
         with media.partial_dir(base, "yt", "yt:abc", "video") as folder:
             file = folder / "clip.mkv"
@@ -206,3 +206,17 @@ def test_youtube_short_cache_never_published(tmp_path, monkeypatch):
         )
     assert not list(base.rglob("*.mkv"))
     assert not channels.library().skip("video")
+
+
+def test_ytdlp_retry_keyword(monkeypatch, tmp_path):
+    import pytest
+    import media
+
+    def inspect_options(opts):
+        for key in ("http", "fragment"):
+            assert 12 <= opts["retry_sleep_functions"][key](n=0) <= 30
+        raise RuntimeError("options checked")
+
+    monkeypatch.setattr(media, "YoutubeDL", inspect_options)
+    with pytest.raises(RuntimeError, match="options checked"):
+        media.download("BVexample", 1, tmp_path / "test.mkv", tmp_path / "cookies", "avc")

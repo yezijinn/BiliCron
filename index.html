@@ -389,7 +389,7 @@
       <div><small>下次运行 · 上海时间</small><strong id="next">—</strong></div>
       <div><small>启用 UP 主 / 全部</small><strong id="enabled">—</strong></div>
       <div>
-        <small>已完成 / 待重试视频</small><strong id="counts">—</strong>
+        <small>已完成 / 待重试 / 仅试看</small><strong id="counts">—</strong>
       </div>
     </div>
     <nav>
@@ -398,6 +398,7 @@
       ><button>资源清理</button> <button>黑名单</button
       ><button id="dyTab" hidden>抖音</button
       ><button id="chTab" hidden>频道追更</button>
+      <button>通知</button>
     </nav>
     <section>
       <article>
@@ -606,7 +607,7 @@
               小时一次，同平台逐条下载，不同平台可并行。</small
             >
             <label
-              >仅下载此日期之后的投稿<input name="after" type="date" /></label
+              >投稿起始日（含当天）<input name="after" type="date" /></label
             ><label
               >最近 N 条 · 0 表示不限<input
                 name="limit"
@@ -999,6 +1000,41 @@
         <div id="chHistory"></div>
       </article>
     </section>
+    <section hidden>
+      <article>
+        <div class="row"><h2>通知</h2><button class="primary" id="saveNotice">保存通知设置</button></div>
+        <small>默认关闭。勾选渠道后保存即启用，可同时使用。测试会向已保存的地址发送一条固定消息。</small>
+        <div class="grid">
+          <label><input type="checkbox" id="nt_digest"> 每日新增视频汇总（无新增不发送）</label>
+          <label>汇总时间 · 北京时间<input type="time" id="nt_at"></label>
+          <label><input type="checkbox" id="nt_captcha"> 抖音需要手动验证时提醒</label>
+          <label><input type="checkbox" id="nt_failure"> 下载失败时提醒（同一视频每小时一次）</label>
+        </div>
+        <small id="nt_status"></small>
+      </article>
+      <article>
+        <div class="row"><h2><label><input type="checkbox" id="nt_mail"> 电子邮件</label></h2><button id="tryMail">测试邮件</button></div>
+        <div class="grid">
+          <label>SMTP 服务器<input id="nt_host" placeholder="smtp.example.com"></label>
+          <label>加密端口<select id="nt_port"><option value="465">465 · SSL</option><option value="587">587 · STARTTLS</option></select></label>
+          <label>发件邮箱（登录名）<input id="nt_sender" type="email"></label>
+          <label>收件邮箱<input id="nt_recipient" type="email"></label>
+          <label>SMTP 授权码<input type="password" autocomplete="new-password" id="nt_password"></label>
+          <label><input type="checkbox" id="nt_clear_password"> 清除授权码</label>
+        </div>
+      </article>
+      <article>
+        <div class="row"><h2><label><input type="checkbox" id="nt_feishu"> 飞书群机器人</label></h2><button id="tryFeishu">测试飞书</button></div>
+        <small>在飞书群中添加自定义机器人，复制 Webhook。若开启关键词，请设置为 BiliCron。</small>
+        <div class="grid">
+          <label>Webhook 地址<input type="password" autocomplete="new-password" id="nt_hook"></label>
+          <label>签名密钥（可选）<input type="password" autocomplete="new-password" id="nt_sign"></label>
+          <label><input type="checkbox" id="nt_clear_hook"> 清除 Webhook</label>
+          <label><input type="checkbox" id="nt_clear_sign"> 清除签名密钥</label>
+        </div>
+        <small>启用后将发送视频标题。凭证保存在本机数据目录，请限制管理页面访问并保护备份。</small>
+      </article>
+    </section>
     <article>
       <div class="row">
         <h2>运行日志</h2>
@@ -1024,7 +1060,9 @@
             type="number"
             placeholder="留空继承"
         /></label>
-        <label>仅下载此日期之后<input name="after" type="date" /></label>
+        <label>作者容量上限（GB）<input type="number" name="capacity_gb" min="0" max="1000000" step="0.01" required /></label>
+        <small class="wide">默认 10 GB，0 不限。超过容量会永久删除该作者较旧的已登记视频及附件。单条超限会移除该条。</small>
+        <label>投稿起始日（含当天）<input name="after" type="date" /></label>
         <label class="wide"
           >存储子目录<input
             name="subdir"
@@ -1082,7 +1120,9 @@
             name="path"
             placeholder="留空继承全局，或填写 /downloads/子目录"
         /></label>
-        <label>仅下载此日期之后<input name="after" type="date" /></label
+        <label>作者容量上限（GB）<input type="number" name="capacity_gb" min="0" max="1000000" step="0.01" required /></label>
+        <small class="wide">默认 10 GB，0 不限。超过容量会永久删除该作者较旧的已登记视频及附件。单条超限会移除该条。</small>
+        <label>投稿起始日（含当天）<input name="after" type="date" /></label
         ><label
           >最近 N 条<input
             name="limit"
@@ -1122,7 +1162,32 @@
       timer,
       poll,
       first = true;
+    const noticeFields = () => all('[id^="nt_"]').filter(el => el.id !== "nt_status");
+    function fillNotice(data) {
+      noticeFields().forEach(el => {
+        const k = el.id.slice(3);
+        if (el.type === "checkbox") el.checked = !!data[k];
+        else el.value = data[k] ?? "";
+        if (el.type === "password") el.placeholder = data.stored.includes(k) ? "已保存，留空不变" : "未设置";
+      });
+      $("nt_status").textContent = data.failed ? "有 " + data.failed + " 条通知多次发送失败，请测试渠道。" : "";
+    }
+    $("saveNotice").onclick = async () => {
+      const data = Object.fromEntries(noticeFields().map(el => [el.id.slice(3), el.type === "checkbox" ? el.checked : el.value.trim()]));
+      fillNotice(await api("notifications", data));
+      notify("通知设置已保存");
+    };
+    for (const [id, ch] of [["tryMail", "mail"], ["tryFeishu", "feishu"]]) {
+      $(id).onclick = async () => {
+        $(id).disabled = true;
+        try {
+          await api("notifications/test/" + ch, {});
+          notify("测试消息已发送");
+        } finally { $(id).disabled = false; }
+      };
+    }
     function tab(n) {
+      if (n === 8) api("notifications").then(fillNotice);
       if (n === 4) loadDisk();
       if (n !== 6) {
         clearTimeout(dyTimer);
@@ -1167,6 +1232,13 @@
     window.onunhandledrejection = (e) => notify(e.reason.message);
     let dyTimer, dyAccount, dyRequest = 0;
     let channelTimer;
+    function subscriptionStart() {
+      const parts = new Intl.DateTimeFormat("en-US", {timeZone:"Asia/Shanghai",year:"numeric",month:"numeric",day:"numeric"}).formatToParts(new Date());
+      const {year, month, day} = Object.fromEntries(parts.map(p => [p.type, Number(p.value)]));
+      const end = new Date(Date.UTC(year, month - 1, 0));
+      end.setUTCDate(Math.min(day, end.getUTCDate()));
+      return end.toISOString().slice(0,10);
+    }
     function openCreator(site, uid, name, rule, add = false) {
       const yt = site === "channels",
         form = $("creatorForm");
@@ -1174,7 +1246,7 @@
       $("ytMode").hidden = !yt;
       form.elements.limit.max = yt ? 15 : 50;
       form.elements.limit.disabled = !add;
-      fill(form, { mode: "all", keep: 0, ...rule });
+      fill(form, { mode: "all", keep: 0, capacity_gb: 10, after: add ? subscriptionStart() : "", ...rule });
       $("saveCreator").textContent = add ? "保存并立即检查" : "保存规则";
       form.onsubmit = async (e) => {
         e.preventDefault();
@@ -1193,9 +1265,9 @@
             await api("channels/subscribe", {
               link: uid,
               limit: +obj.limit || 1,
-              rule: obj,
+              rule: obj, confirm: true,
             });
-          else await api("douyin/author", { uid, enabled: true, rule: obj });
+          else await api("douyin/author", { uid, enabled: true, rule: obj, confirm: true });
         } else await api(site + "/rule", { uid, rule: obj, confirm: true });
         $("creatorDlg").close();
         if (yt) channelLoad();
@@ -1737,7 +1809,7 @@
         cb.checked = s.enabled;
         cb.onchange = async () => {
           try {
-            await api("sub", { ...s, enabled: cb.checked });
+            await api("sub", { ...s, after: cb.checked && !s.clear_date && !s.after ? subscriptionStart() : s.after, enabled: cb.checked });
           } finally {
             await refresh();
           }
@@ -1789,7 +1861,7 @@
       $("enabled").textContent =
         state.subs.filter((s) => s.enabled).length + " / " + state.subs.length;
       $("counts").textContent =
-        c.total - c.errors - c.pending + " / " + c.errors;
+        c.total - c.errors - c.pending - c.restricted + " / " + c.errors + " / " + c.restricted;
       const warningStamp = JSON.stringify(state.warnings);
       if ($("pausedVideos").dataset.stamp !== warningStamp) {
         const panel = $("pausedVideos");
@@ -1842,6 +1914,24 @@
             }
           };
           box.append(title, desc, label, btn);
+          if (w.key.startsWith("BV")) {
+            const reject = document.createElement("button");
+            reject.type = "button";
+            reject.className = "danger";
+            reject.textContent = "删除并拉黑整条投稿";
+            reject.onclick = async () => {
+              reject.disabled = true;
+              try {
+                const url = "reject-video/" + w.key;
+                const plan = await api(url, {token:w.token});
+                if (!confirm(w.title + "\n" + w.key + " · 共 " + w.count + " 个分 P\n永久删除已登记的视频、附件和续传文件，共 " + plan.count + " 个文件（" + (plan.size / 1048576).toFixed(1) + " MiB）。\n拉黑后不会再下载这条投稿的任何分 P，其他投稿不受影响。确定继续？")) return;
+                const result = await api(url, {token:w.token, preview:plan.preview});
+                notify(result.failed.length ? "已拉黑，部分文件删除失败，请查看日志" : "已删除并拉黑整条投稿");
+                await refresh();
+              } finally { reject.disabled = false; }
+            };
+            box.append(reject);
+          }
           panel.append(box);
         }
       }
@@ -1926,7 +2016,7 @@
         ? ""
         : "保存后立即读取昵称并检查已启用的投稿";
       $("problem").textContent = "";
-      fill($("sub"), { keep: 10, ...(s || { enabled: true }) });
+      fill($("sub"), { keep: 10, capacity_gb: 10, ...(s || { enabled: true, after: subscriptionStart() }) });
       const { auto_clean, keep } = $("sub").elements;
       auto_clean.onchange = () => {
         keep.disabled = $("keepHint").hidden = !auto_clean.checked;
@@ -1947,13 +2037,13 @@
       e.preventDefault();
       try {
         const data = read(e.target);
-        if (data.auto_clean) {
+        if (!data.keep) data.keep = 10;
+        if (data.auto_clean || Number(data.capacity_gb)) {
           const plan = await api("sub/preview", { ...data, enabled: true });
-          if (
+          if ((data.auto_clean || plan.count) &&
             !confirm(
-              "启用订阅后，每次检查成功仅保留最新 " +
-                data.keep +
-                " 条。超出的文件将永久删除，无法撤销。\n当前预计删除 " +
+              (data.auto_clean ? "仅保留最新 " + data.keep + " 条。" : "") +
+                "超出容量或条数的旧文件将永久删除，无法撤销。\n当前预计删除 " +
                 plan.count +
                 " 条（最多列出 5 条），实际以执行时为准。\n" +
                 plan.titles.join("\n") +

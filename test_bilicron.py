@@ -44,7 +44,7 @@ def test_rules(monkeypatch):
         return [v["bvid"] async for v in main.posts(u, after, limit)]
 
     assert len(asyncio.run(collect(None, 10))) == 10
-    assert asyncio.run(collect("2023-12-30", 10)) == ["0", "1"]
+    assert asyncio.run(collect("2023-12-30", 10)) == ["0", "1", "2"]
     assert asyncio.run(collect("2023-12-30", 1)) == ["0"]
 
 
@@ -561,8 +561,8 @@ def test_short_merge_end_to_end(tmp_path, monkeypatch):
         asyncio.run(main.process("BVsample", main.root, None, main.Config(), set()))
         assert len(main.sql("select * from parts")) == 1
         migrated = Path(main.sql("select path from parts")[0]["path"])
-        assert migrated.is_file() and migrated.stem.endswith(
-            media.publication_suffix(1797984000)
+        assert migrated.is_file() and migrated.stem.startswith(
+            media.publication_prefix(1797984000)
         )
 
 
@@ -1308,6 +1308,20 @@ def test_block_across_sources(monkeypatch, source):
     v.get_info.assert_awaited_once()
 
 
+def test_short_date_prefix():
+    from datetime import datetime
+    from archive import split_stamp
+
+    for year, month, day, expected in [
+        (2026, 12, 25, "61225"),
+        (2027, 1, 5, "70105"),
+        (2030, 1, 1, "00101"),
+    ]:
+        ts = datetime(year, month, day, 0, 0, tzinfo=media.TZ).timestamp()
+        assert media.publication_prefix(ts) == expected + "01"
+        assert split_stamp(expected + "_标题_20260101") == ("标题_20260101", expected)
+
+
 def test_publication_time(tmp_path, monkeypatch):
     import sqlite3
     from datetime import datetime
@@ -1320,7 +1334,7 @@ def test_publication_time(tmp_path, monkeypatch):
     ts = int(datetime(2026, 12, 12, 12, 12, 37, tzinfo=media.TZ).timestamp())
     info = dict(pubdate=ts, owner={"name": "甲"}, title="标题", pages=[{}, {}])
     base, part = media.names(info, dict(part="第一集", page=1))
-    assert base.name == "标题_20261212_1212" and part == "第一集_P01_20261212_1212"
+    assert base.name == "6121201_标题" and part == "6121201_第一集_P01"
     with TestClient(main.app):
         db = main.data / "state.db"
         old = main.root / "甲" / "标题_20261212"
@@ -1342,7 +1356,7 @@ def test_publication_time(tmp_path, monkeypatch):
         for ext in (".mkv", ".xml", ".ass", ".jpg"):
             assert dest.with_suffix(ext).stat().st_mtime == ts
         with sqlite3.connect(db) as con:
-            assert available_base(con, main.root / base).name == "标题_2_20261212_1212"
+            assert available_base(con, main.root / base).name == "6121201_标题-2"
         main.sql("update archives set source='series'")
         assert migrate_time(db, main.root, "B", ts + 60) is None
         assert dest.stat().st_mtime == ts
@@ -1394,6 +1408,19 @@ def test_retention(tmp_path, monkeypatch):
         assert client.post("/sub", json=rule).is_success
         main.apply_retention(main.subscriptions())
         assert len(list(main.root.glob("*.mkv"))) == 8
+        assert (
+            client.post("/sub/preview", json=dict(rule, capacity_gb=0)).json()["count"]
+            == 0
+        )
+        assert client.post(
+            "/sub/preview", json=dict(rule, capacity_gb=40 / 10**9)
+        ).json()["titles"] == ["BV1"]
+        assert (
+            client.post("/sub/preview", json=dict(rule, capacity_gb=48 / 10**9)).json()[
+                "count"
+            ]
+            == 0
+        )
         rule.update(auto_clean=True, keep=1)
         assert client.post("/sub", json=dict(rule, keep=0)).status_code == 422
         assert client.post("/sub/preview", json=rule).json() == dict(
@@ -1466,3 +1493,32 @@ def test_similar_comments():
     assert fold_comments(tree, "exact") == 0
     assert fold_comments(tree, "similar") == 2
     assert root[0].text == "好看（2）" and root[-1].text == "好看"
+
+
+def test_preview_pauses_only_restricted_video(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "root", tmp_path / "downloads")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    info = dict(is_upower_exclusive=True, is_upower_preview=True, is_upower_play=False)
+    info.update(bvid="BVtest", pages=[], title="test")
+    assert main.preview_only(info)
+    assert not main.preview_only(dict(info, is_upower_play=True))
+    assert not main.preview_only({})
+    with TestClient(main.app) as client:
+        main.sql(
+            "insert into parts(bvid,cid,page,path,video,error) values('BVtest',1,1,'a',0,'视频 ValueError')"
+        )
+        main.put("transfer:BVtest", {"target": "test"})
+        main.put("transfer:BVnormal", {"target": "normal"})
+        asyncio.run(
+            main.process(
+                "BVtest", main.root, None, main.Config(), set(), prepared=(None, info)
+            )
+        )
+        assert [r["key"] for r in main.due_transfers()] == ["transfer:BVnormal"]
+        assert main.get("transfer:BVtest")["target"] == "test"
+        counts = client.get("/state").json()["counts"]
+        assert counts["restricted"] == 1 and counts["errors"] == 0
+        main.put("transfer:BVtest", {"check_access": 1})
+        assert len(main.due_transfers()) == 2
+        assert main.reason(ValueError("sensitive")) == "ValueError"

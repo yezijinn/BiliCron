@@ -42,10 +42,12 @@ def clean(s):
 
 
 def names(info, p):
-    stamp = publication_suffix(info["pubdate"])
-    base = f"{clean(info['title'])}_{stamp}"
+    stamp = publication_prefix(info["pubdate"])
+    base = f"{stamp}_{clean(info['title'])}"
     multi = len(info["pages"]) > 1
-    stem = f"{clean(p['part'])}_P{p['page']:02}_{stamp}" if multi else base
+    if multi:
+        stamp = stamp[:5] + str(p["page"]).zfill(2)
+    stem = f"{stamp}_{clean(p['part'])}_P{p['page']:02}" if multi else base
     return (
         Path(clean(info["owner"]["name"])) / base,
         stem,
@@ -273,8 +275,8 @@ def _download_streams(
             retries=1,
             fragment_retries=1,
             retry_sleep_functions={
-                "http": lambda _: random.uniform(12, 30),
-                "fragment": lambda _: random.uniform(12, 30),
+                "http": lambda n: random.uniform(12, 30),
+                "fragment": lambda n: random.uniform(12, 30),
             },
             concurrent_fragment_downloads=1,
             sleep_interval_requests=random.uniform(1, 3),
@@ -333,8 +335,8 @@ def _download_streams(
         raise
 
 
-def publication_suffix(ts):
-    return datetime.fromtimestamp(ts, TZ).strftime("%Y%m%d_%H%M")
+def publication_prefix(ts):
+    return datetime.fromtimestamp(ts, TZ).strftime("%Y%m%d")[3:] + "01"
 
 
 def stamp_file(path, ts):

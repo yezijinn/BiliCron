@@ -58,7 +58,8 @@ def flatten_singles(dbpath, root, flat=True):
                 "select rowid,path from parts where bvid=?", (bv,)
             ).fetchall()
             if not parts or not all(
-                Path(f).parent == src and Path(f).stem.startswith(base.name)
+                Path(f).parent == src
+                and split_stamp(Path(f).stem)[0].startswith(split_stamp(base.name)[0])
                 for _, f in parts
             ):
                 continue
@@ -102,7 +103,8 @@ def relocate(dbpath, root, bv, source, parent):
         if old is None:
             return None
         flat = bool(parts) and all(
-            Path(f).parent == old.parent and Path(f).stem.startswith(old.name)
+            Path(f).parent == old.parent
+            and split_stamp(Path(f).stem)[0].startswith(split_stamp(old.name)[0])
             for _, f in parts
         )
         if (
@@ -222,9 +224,7 @@ def migrate_names(dbpath, root):
 
 
 def valid_base(path, bv):
-    return path.name.endswith("_" + bv) or bool(
-        re.search(r"_\d{8}(?:_\d{4})?$", path.name)
-    )
+    return path.name.endswith("_" + bv) or bool(split_stamp(path.name)[1])
 
 
 def available_base(db, base):
@@ -247,7 +247,8 @@ def available_base(db, base):
         n += 1
         candidate = base.with_name(
             f"{title}_{n}_{date}"
-            if re.search(r"_\d{8}(?:_\d{4})?$", base.name)
+            if not base.name.startswith(date + "_")
+            and re.search(r"_\d{8}(?:_\d{4})?$", base.name)
             else f"{base.name}-{n}"
         )
     return candidate
@@ -323,15 +324,18 @@ def migrate_titles(dbpath, root, known):
 
 
 def split_stamp(name):
+    if re.match(r"^[0-9]{5}(?:[0-9]{2,})?_.", name, re.S):
+        stamp, _, title = name.partition("_")
+        return title, stamp
     m = re.fullmatch(r"(.+)_(\d{8}(?:_\d{4})?)", name, re.S)
     return m.groups() if m else (name, "")
 
 
 def migrate_time(dbpath, root, bv, ts):
     """Only move tracked files. Roll back the whole post on conflict."""
-    from media import publication_suffix, stamp_media
+    from media import publication_prefix, stamp_media
 
-    stamp = publication_suffix(ts)
+    stamp = publication_prefix(ts)
     with closing(sqlite3.connect(dbpath, timeout=30)) as db:
         db.execute("begin immediate")
         row = db.execute(
@@ -343,10 +347,11 @@ def migrate_time(dbpath, root, bv, ts):
         title, previous = split_stamp(old.name)
         if not previous or old.resolve() != old or not old.is_relative_to(root):
             raise ValueError("归档路径异常")
-        if previous == stamp:
+        if previous[:5] == stamp[:5] and len(previous) >= 7:
+            stamp = previous
             new = old
         else:
-            new = available_base(db, old.with_name(f"{title}_{stamp}"))
+            new = available_base(db, old.with_name(f"{stamp}_{title}"))
         moves = {}
         updates = []
         for rid, name in db.execute("select rowid,path from parts where bvid=?", (bv,)):
@@ -356,7 +361,7 @@ def migrate_time(dbpath, root, bv, ts):
             stem, tail = split_stamp(movie.stem)
             if not tail:
                 raise ValueError("无法识别日期")
-            target = new.name if movie.stem == old.name else f"{stem}_{stamp}"
+            target = new.name if movie.stem == old.name else f"{stamp}_{stem}"
             dest = (new if movie.parent == old else new.parent) / (
                 target + movie.suffix
             )
@@ -397,3 +402,142 @@ def migrate_time(dbpath, root, bv, ts):
         for path, _ in updates:
             stamp_media(Path(path), ts)
         return new
+
+
+def number_files(data, root, dy, yt, preview=False):
+    """Run while all three workers are idle. Match shared mounts by directory inode."""
+    from collections import defaultdict
+    from media import publication_prefix
+    import secrets
+
+    buckets = defaultdict(list)
+    moves, updates = {}, []
+    with closing(sqlite3.connect(data / "state.db", timeout=3)) as db:
+        sources = [
+            (
+                "parts",
+                root,
+                """select distinct p.path,cast(k.value as integer),p.bvid,a.folder,p.page
+            from parts p join archives a on a.bvid=p.bvid join kv k on k.key='published:'||p.bvid
+            where a.source!='series'""",
+            )
+        ]
+        for alias, (path, base), table in (("dy", dy, "videos"), ("yt", yt, "entries")):
+            if not path.is_file() or not base.is_dir():
+                continue
+            db.execute(f"attach database ? as {alias}", (str(path),))
+            if db.execute(
+                f"select 1 from {alias}.sqlite_master where name='managed'"
+            ).fetchone():
+                sources.append(
+                    (
+                        alias + "." + table,
+                        base,
+                        f"select path,ts,id,null,0 from {alias}.managed where status='完成'",
+                    )
+                )
+        db.execute("begin immediate")
+        for table, base, query in sources:
+            for name, ts, key, folder, page in db.execute(query):
+                p = Path(name)
+                match = re.fullmatch(r"[0-9]{5}(?:[0-9]{2,})?_(.+)", p.stem, re.S)
+                if (
+                    not match
+                    or not ts
+                    or p.suffix not in (".mkv", ".mp4")
+                    or not p.parent.is_dir()
+                    or (
+                        not p.is_file()
+                        and not any(
+                            p.with_suffix(ext).is_file()
+                            for ext in (".xml", ".jpg", ".ass")
+                        )
+                    )
+                ):
+                    continue
+                if p.resolve() != p or not p.is_relative_to(base):
+                    raise ValueError("编号路径异常")
+                st = p.parent.stat()
+                day = publication_prefix(ts)[:5]
+                buckets[st.st_dev, st.st_ino, day].append(
+                    (ts, str(key), page, p, table, folder, match[1])
+                )
+        claimed = set()
+        for (_, _, day), rows in buckets.items():
+            for n, (_, key, page, p, table, folder, title) in enumerate(
+                sorted(rows, key=lambda r: (not r[3].is_file(), r)), 1
+            ):
+                dst = p.with_name(f"{day}{n:02d}_{title}{p.suffix}")
+                if p == dst:
+                    continue
+                if (
+                    folder
+                    and Path(folder).name == p.stem
+                    and p.parent == Path(folder).parent
+                ):
+                    updates.append(
+                        (
+                            "update archives set folder=? where bvid=?",
+                            (str(dst.with_suffix("")), key),
+                        )
+                    )
+                updates.append(
+                    (f"update {table} set path=? where path=?", (str(dst), str(p)))
+                )
+                if not folder:
+                    updates.append(
+                        (
+                            f"update {table[:2]}.managed set path=? where path=? and status='完成'",
+                            (str(dst), str(p)),
+                        )
+                    )
+                for ext in (
+                    p.suffix,
+                    ".xml",
+                    ".ass",
+                    ".jpg",
+                    ".png",
+                    ".srt",
+                    ".vtt",
+                    ".m4a",
+                    ".flac",
+                ):
+                    src = p.with_suffix(ext)
+                    target = dst.with_suffix(ext)
+                    if src.is_symlink() or target.is_symlink():
+                        raise ValueError("编号路径包含链接")
+                    if not src.is_file():
+                        if target.exists():
+                            raise FileExistsError("目标已有同名附件")
+                        continue
+                    if target in claimed or src in moves:
+                        raise FileExistsError("重复路径")
+                    claimed.add(target)
+                    moves[src] = target
+        for dst in claimed:
+            if dst.exists() and dst not in moves:
+                raise FileExistsError("已有未登记的同名文件")
+        if preview or not moves:
+            return len(moves)
+        staged = {}
+        done = {}
+        try:
+            for src in moves:
+                tmp = src.with_name(".bilicron-order-" + secrets.token_hex(16))
+                src.rename(tmp)
+                staged[src] = tmp
+            for src, dst in moves.items():
+                if dst.exists() or dst.is_symlink():
+                    raise FileExistsError("编号冲突")
+                staged[src].rename(dst)
+                done[src] = dst
+            for sql, args in updates:
+                db.execute(sql, args)
+            db.commit()
+        except BaseException:
+            for src, dst in done.items():
+                dst.rename(staged[src])
+            for src, tmp in staged.items():
+                tmp.rename(src)
+            raise
+        return len(moves)

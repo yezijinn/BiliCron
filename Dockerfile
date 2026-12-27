@@ -16,6 +16,6 @@ RUN if [ "$WITH_DOUYIN" = "1" ]; then \
     apt-get update && apt-get install -y --no-install-recommends chromium fonts-noto-cjk && rm -rf /var/lib/apt/lists/* && \
     pip install --no-cache-dir --target /opt/douyin douyin-dl-cli==2.1.1 playwright==1.56.0; fi
 ENV WITH_DOUYIN=${WITH_DOUYIN} DOUYIN_BROWSER=/usr/bin/chromium
-COPY --chmod=644 main.py feeds.py join_parts.py archive.py media.py douyin.py channels.py creator_rules.py pacing.py index.html ./
+COPY --chmod=644 main.py feeds.py join_parts.py archive.py media.py douyin.py channels.py creator_rules.py pacing.py notifications.py index.html ./
 EXPOSE 8080
 CMD ["uvicorn","main:app","--host","0.0.0.0","--port","8080","--no-access-log"]

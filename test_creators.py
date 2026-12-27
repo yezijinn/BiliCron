@@ -27,7 +27,7 @@ def test_channels(isolated, monkeypatch):
     monkeypatch.setattr(ch, "read_feed", mock)
     downloader = AsyncMock(side_effect=[OSError(), "/b", "/d", "/c"])
     monkeypatch.setattr(ch, "download", downloader)
-    asyncio.run(ch.run(ch.Creator(link=k[3:], limit=1)))
+    asyncio.run(ch.run(ch.Creator(link=k[3:], limit=1, rule=ch.rules.Rule(after=None))))
     assert "待重试" in ch.query("select last from creators")[0]["last"]
     asyncio.run(ch.run())
     asyncio.run(ch.run())
@@ -142,8 +142,10 @@ def test_sources(isolated, monkeypatch):
     api.get_user_collection.return_value = page(10001, 10002)
     api.get_user_like.return_value = page(10002, 10003)
     api.get_hot_search_board.return_value = {"items": [{"word": "abc"}]}
+
     async def topics(api, n, errors):
         yield page(10004)["items"][0]
+
     monkeypatch.setattr(dy, "trending", topics)
     save = AsyncMock(return_value=True)
     monkeypatch.setattr(dy, "save", save)
@@ -173,12 +175,15 @@ def test_scheduled_douyin_queue(isolated, monkeypatch):
     dy.put("session", {"me": {"uid": "alice"}})
     dy.put("options:alice", {"enabled": True, "hot": True})
     calls = []
+
     async def task(action):
         calls.append(action)
         await asyncio.sleep(0)
         return "ok"
+
     monkeypatch.setattr(dy, "work", task)
     monkeypatch.setattr(dy, "job", None)
+
     async def run():
         try:
             dy.launch(dy.work, "manual_board")
@@ -203,6 +208,7 @@ def test_scheduled_douyin_queue(isolated, monkeypatch):
         finally:
             await dy.stop()
             assert dy.retry_timer is None
+
     asyncio.run(run())
 
 
@@ -210,13 +216,16 @@ def test_restart_during_scheduled_job(isolated, monkeypatch):
     dy.put("session", {"me": {"uid": "alice"}})
     dy.put("options:alice", {"enabled": True, "hot": True})
     calls = []
+
     async def task(action):
         calls.append(action)
         if len(calls) == 1:
             await asyncio.Event().wait()
         return "done"
+
     monkeypatch.setattr(dy, "work", task)
     monkeypatch.setattr(dy, "job", None)
+
     async def run():
         await dy.tick()
         await asyncio.sleep(0)
@@ -235,6 +244,7 @@ def test_restart_during_scheduled_job(isolated, monkeypatch):
         await dy.stop(cancel=True)
         dy.restore_queue()
         assert not dy.busy() and not dy.pending
+
     asyncio.run(run())
 
 
@@ -243,8 +253,17 @@ def test_recover_published_file(isolated, tmp_path, monkeypatch):
     dy.put("session", {"me": {"uid": "alice"}})
     path = tmp_path / "movie.mp4"
     path.write_bytes(b"video")
-    dy.sql("insert into publishing values(?,?,?,?,?,?,?,?)", "12345", "alice",
-           "author", "movie", "sub", 1000, str(path), dy.library().fingerprint(path))
+    dy.sql(
+        "insert into publishing values(?,?,?,?,?,?,?,?)",
+        "12345",
+        "alice",
+        "author",
+        "movie",
+        "sub",
+        1000,
+        str(path),
+        dy.library().fingerprint(path),
+    )
     dy.recover_files()
     dy.recover_files()
     assert dy.library().skip("12345")
@@ -254,7 +273,11 @@ def test_recover_published_file(isolated, tmp_path, monkeypatch):
 
 def test_verify_lifecycle():
     async def run():
-        page = Mock(url="https://www.douyin.com/search/example", goto=AsyncMock(), mouse=AsyncMock())
+        page = Mock(
+            url="https://www.douyin.com/search/example",
+            goto=AsyncMock(),
+            mouse=AsyncMock(),
+        )
         frame = Mock(url="https://rmc.bytedance.com/")
         box = AsyncMock()
         box.is_visible.return_value = True
@@ -268,9 +291,16 @@ def test_verify_lifecycle():
             await dy.verify(dy.Gesture(token=token, event=event))
         assert page.mouse.up.await_count == 2
         page.frames = []
-        response = Mock(url="https://www.douyin.com/aweme/v1/web/search/item/", status=200)
-        response.json = AsyncMock(return_value={"data": [{"aweme_info": {
-            "aweme_id": "123456", "video": {"duration": 1}}}]})
+        response = Mock(
+            url="https://www.douyin.com/aweme/v1/web/search/item/", status=200
+        )
+        response.json = AsyncMock(
+            return_value={
+                "data": [
+                    {"aweme_info": {"aweme_id": "123456", "video": {"duration": 1}}}
+                ]
+            }
+        )
         page.on.call_args.args[1](response)
         assert (await asyncio.wait_for(job, 2))["aweme_id"] == "123456"
         assert dy.challenge is None
@@ -282,4 +312,5 @@ def test_verify_lifecycle():
         job.cancel()
         await asyncio.gather(job, return_exceptions=True)
         assert dy.challenge is None
+
     asyncio.run(run())

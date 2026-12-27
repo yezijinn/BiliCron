@@ -1,6 +1,7 @@
 """Optional Douyin integration. No Bilibili jobs, records or credentials."""
 
 import asyncio
+import notifications
 import base64
 import json
 import os
@@ -19,7 +20,7 @@ from pydantic import BaseModel, Field
 
 import creator_rules as rules
 import pacing
-from media import clean, publication_suffix, stamp_file, partial_dir
+from media import clean, publication_prefix, stamp_file, partial_dir
 
 if os.getenv("WITH_DOUYIN") == "1" and Path("/opt/douyin").is_dir():
     sys.path.append("/opt/douyin")
@@ -53,6 +54,7 @@ class Author(BaseModel):
     uid: str = Field(min_length=1, max_length=512)
     enabled: bool = True
     rule: rules.Rule | None = None
+    confirm: bool = False
 
 
 class Problem(Exception):
@@ -531,6 +533,12 @@ async def search_topic(page, word, progress=""):
                         token=secrets.token_hex(16),
                         deadline=deadline,
                     )
+                    notifications.event(
+                        "captcha",
+                        "抖音",
+                        "hot",
+                        "请在 5 分钟内打开 BiliCron 的抖音页，手动完成验证",
+                    )
                     status = f"抖音热榜 {progress} 等待手动验证，请在下方操作"
                 await asyncio.sleep(0.45)
                 continue
@@ -836,6 +844,7 @@ def finish_publish(row):
         int(time.time()),
     )
     lib.record(row["id"], row["uid"], row["title"], row["ts"], path)
+    notifications.event("digest", "抖音", row["id"], row["title"])
     sql("delete from publishing where id=?", row["id"])
 
 
@@ -863,7 +872,7 @@ async def save(api, http, v, source, author):
         return False
     ts = int(v["create_time"])
     title = v.get("desc") or oid
-    path = root / author / (clean(title) + "_" + publication_suffix(ts) + ".mp4")
+    path = root / author / (publication_prefix(ts) + "_" + clean(title) + ".mp4")
     if path.resolve() != path:
         raise Problem("下载路径异常")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -973,10 +982,8 @@ async def work(action, author=None):
             info = await api.get_user_info(uid)
             if not info or info.get("sec_uid") != uid:
                 raise Problem("未能读取作者主页")
-            if author.rule and not sql(
-                "select 1 from authors where account=? and uid=?", account, uid
-            ):
-                lib.change(rules.Change(uid=uid, rule=author.rule))
+            if not sql("select 1 from authors where account=? and uid=?", account, uid):
+                lib.initialize(uid, author.rule, author.confirm)
             sql(
                 "insert or replace into authors values(?,?,?,?)",
                 account,
@@ -1138,6 +1145,7 @@ async def work(action, author=None):
                         )
                         errors.append(title[:25] + " · 待确认")
                     except Exception as ex:
+                        notifications.event("failure", "抖音", oid, title)
                         lib.record(
                             oid, owner if kind == "sub" else "@" + kind, title, ts
                         )
@@ -1422,6 +1430,7 @@ async def author_action(a: Author):
             uid,
         )
         if a.enabled:
+            library().initialize(uid, a.rule, a.confirm)
             return launch(work, "add", a)
         return True
     return launch(work, "add", a)

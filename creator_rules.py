@@ -1,5 +1,6 @@
 """Per-platform author rules and verified, opt-in retention."""
 
+import calendar
 import json
 import secrets
 from datetime import date, datetime
@@ -23,7 +24,36 @@ class Large(Exception):
     pass
 
 
+def month_ago(today=None):
+    today = today or datetime.now(TZ).date()
+    year = today.year - int(today.month == 1)
+    month = today.month - 1 or 12
+    return date(year, month, min(today.day, calendar.monthrange(year, month)[1]))
+
+
+def excess(items, keep, capacity_gb):
+    """Newest first. Reject individually oversized posts before trimming the oldest."""
+    cap = int(capacity_gb * 1_000_000_000)
+    candidates = []
+    drop = []
+    used = 0
+    for key, size in items:
+        if capacity_gb and size > cap:
+            drop.append(key)
+        else:
+            candidates.append((key, size))
+            used += size
+    while candidates and (
+        (capacity_gb and used > cap) or (keep and len(candidates) > keep)
+    ):
+        key, size = candidates.pop()
+        used -= size
+        drop.append(key)
+    return drop
+
+
 class Rule(BaseModel):
+    capacity_gb: float = Field(10, ge=0, le=1000000, allow_inf_nan=False)
     limit: int | None = Field(None, ge=1, le=50)
     after: date | None = None
     subdir: str = Field("", max_length=100)
@@ -42,7 +72,7 @@ class Rule(BaseModel):
     def accepts(self, title, ts):
         return (
             not self.blocked
-            and (not self.after or day(ts) > self.after.isoformat())
+            and (not self.after or day(ts) >= self.after.isoformat())
             and not any(
                 word.strip().casefold() in title.casefold()
                 for word in self.exclude.splitlines()
@@ -81,6 +111,15 @@ class Library:
             "select rule from author_rules where account=? and uid=?", self.account, uid
         )
         return Rule.model_validate_json(rows[0]["rule"]) if rows else Rule()
+
+    def initialize(self, uid, rule=None, confirm=False):
+        if not self.sql(
+            "select 1 from author_rules where account=? and uid=?", self.account, uid
+        ):
+            rule = rule or Rule()
+            if "after" not in rule.model_fields_set:
+                rule.after = month_ago()
+            self.change(Change(uid=uid, rule=rule, confirm=confirm))
 
     def change(self, item):
         if item.rule.keep and not item.confirm:
@@ -194,22 +233,21 @@ class Library:
 
     def retain(self, uid):
         rule = self.rule(uid)
-        if rule.blocked or not rule.keep:
+        if rule.blocked or not (rule.keep or rule.capacity_gb):
             return
         rows = self.sql(
             "select * from managed where account=? and uid=? and status='完成' order by ts desc,id desc",
             self.account,
             uid,
         )
-        if len(rows) <= rule.keep:
-            return
         # A missing mount or a replaced file must never make a different file disposable.
         for row in rows:
             p = Path(row["path"])
             if not p.is_file() or self.fingerprint(p) != row["stamp"]:
                 raise HTTPException(409, "有文件缺失或变化，暂停自动清理")
-        for row in rows[rule.keep :]:
-            self.remove(row["id"])
+        sizes = [(r["id"], Path(r["path"]).stat().st_size) for r in rows]
+        for vid in excess(sizes, rule.keep, rule.capacity_gb):
+            self.remove(vid)
 
 
 def install(router, library, busy, valid, max_limit):

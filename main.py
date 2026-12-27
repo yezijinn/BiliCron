@@ -1,4 +1,6 @@
+import hashlib
 import asyncio
+import notifications
 import base64
 import io
 import json
@@ -208,6 +210,7 @@ def denied(info):
 
 
 class Sub(Rules):
+    capacity_gb: float = Field(10, ge=0, le=1000000, allow_inf_nan=False)
     auto_clean: bool = False
     keep: int = Field(10, ge=1, le=100000)
 
@@ -371,6 +374,17 @@ async def lifespan(app):
         retry_downloads, "interval", seconds=45, jitter=8, id="resume_files"
     )
     retry_after.clear()
+    scheduler.add_job(
+        notifications.flush,
+        "interval",
+        seconds=15,
+        id="notifications",
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        refresh_numbers, "interval", seconds=30, id="numbers", max_instances=1
+    )
     scheduler.start()
     if os.getenv("WITH_DOUYIN") == "1":
         douyin.restore_queue()
@@ -383,7 +397,7 @@ async def lifespan(app):
             task = asyncio.create_task(upgrade_parts(pending))
         else:
             put("short_parts_checked", True)
-    if sql("select 1 from kv where key like 'transfer:%' limit 1"):
+    if due_transfers():
         task = asyncio.create_task(resume_transfers(task))
     yield
     scheduler.shutdown(wait=False)
@@ -409,6 +423,7 @@ app = FastAPI(
 
 app.include_router(douyin.router)
 app.include_router(channels.router)
+app.include_router(notifications.router)
 
 
 @app.middleware("http")
@@ -596,6 +611,24 @@ def subscriptions():
     ]
 
 
+async def refresh_numbers():
+    from archive import number_files
+
+    if busy() or quick_tasks or douyin.busy() or channels.busy():
+        return
+    try:
+        count = number_files(
+            data,
+            root,
+            (douyin.folder / "library.sqlite", douyin.root),
+            (channels.dbfile, channels.root),
+        )
+        if count:
+            log.info("按投稿日期更新了 %d 个文件的编号", count)
+    except (OSError, ValueError, sqlite3.Error) as ex:
+        log.warning("文件编号未完成 %s", reason(ex))
+
+
 def busy():
     return task is not None and not task.done()
 
@@ -641,7 +674,8 @@ async def state():
         logs=lines,
         parts=history(),
         counts=sql(
-            "select count(*) total,count(case when error not in ('','处理中') then 1 end) errors,count(case when error='处理中' then 1 end) pending from parts"
+            "select count(*) total,count(case when error not in ('','处理中',?) then 1 end) errors,count(case when error=? then 1 end) restricted,count(case when error='处理中' then 1 end) pending from parts",
+            (PREVIEW, PREVIEW),
         )[0],
     )
 
@@ -688,6 +722,18 @@ async def sub(s: Sub, added: bool = False):
     if added and blocked("", s.uid):
         raise HTTPException(400, "此 UP 主已被拉黑")
     directory(s.path)
+    if (
+        "after" not in s.model_fields_set
+        and not s.clear_date
+        and (
+            added
+            or (
+                s.enabled
+                and not any(r["uid"] == s.uid and r["enabled"] for r in subscriptions())
+            )
+        )
+    ):
+        s.after = creator_rules.month_ago()
     name = ""
     if added:
         try:
@@ -825,14 +871,14 @@ async def posts(u, after, limit):
             if x["bvid"] in seen:
                 continue
             seen.add(x["bvid"])
-            if not after or day(x["created"]) > str(after):
+            if not after or day(x["created"]) >= str(after):
                 yield x
             if limit and len(seen) >= limit:
                 return
         if (
             len(seen) == old
             or len(items) < 30
-            or (after and day(items[-1]["created"]) <= str(after))
+            or (after and day(items[-1]["created"]) < str(after))
         ):
             break
         pn += 1
@@ -853,6 +899,14 @@ def reason(e):
     if pacing.limited(e):
         pacing.bili.suspend()
         return "风控，暂停本平台 30–60 分钟"
+    if isinstance(e, ValueError) and str(e) in {
+        "没有视频流",
+        "没有音频流",
+        "续传目录包含链接",
+        "流文件大小不符，下次仅重试异常流",
+        "视频时长与投稿不一致，暂不归档",
+    }:
+        return str(e)
     if isinstance(e, OSError):
         return f"文件系统错误 {e.errno}"
     return type(e).__name__ + (f" ({code})" if code else "")
@@ -863,6 +917,33 @@ def exists(p):
 
 
 retry_after = {}
+PREVIEW = "充电专属 · 当前账号仅可试看"
+
+
+def due_transfers():
+    return sql(
+        """select key,value from kv where key like 'transfer:%'
+           and coalesce(json_extract(value,'$.check_access'),0)<=?""",
+        (time.time(),),
+    )
+
+
+def preview_only(info):
+    return (
+        info.get("is_upower_exclusive")
+        and info.get("is_upower_preview")
+        and not info.get("is_upower_play")
+    )
+
+
+def hold_preview(bv):
+    # Keep the original destination and queue identity across restarts.
+    transfer = get("transfer:" + bv)
+    if transfer:
+        transfer["check_access"] = int(time.time()) + 86400
+        put("transfer:" + bv, transfer)
+    sql("update parts set error=? where bvid=? and video=0", (PREVIEW, bv))
+    log.info("%s %s，跳过不完整视频", bv, PREVIEW)
 
 
 async def retry_downloads():
@@ -876,7 +957,7 @@ async def retry_downloads():
         if gate is pacing.bili:
             if busy() or quick_tasks:
                 continue
-            pending = bool(sql("select 1 from kv where key like 'transfer:%' limit 1"))
+            pending = bool(due_transfers())
             if pending:
                 task = asyncio.create_task(resume_transfers(None))
         elif gate is pacing.dy:
@@ -911,7 +992,7 @@ async def retry_downloads():
 async def resume_transfers(previous):
     if previous:
         await previous
-    for row in sql("select key,value from kv where key like 'transfer:%'"):
+    for row in due_transfers():
         bv = row["key"].split(":", 1)[1]
         item = json.loads(row["value"])
         if blocked(bv) or bv in get("paused_videos", []):
@@ -963,7 +1044,11 @@ async def part(v, info, p, target, cfg, archive=None):
             if not info.get("episode_id")
             else (movie.stem, "修订")
         )
-        movie = movie.with_name(f"{name}_cid{cid}_{stamp}{movie.suffix}")
+        movie = movie.with_stem(
+            f"{stamp}_{name}_cid{cid}"
+            if movie.stem.startswith(stamp + "_")
+            else f"{name}_cid{cid}_{stamp}"
+        )
     if prev:
         old = Path(prev[0]["path"])
         if old.resolve().is_relative_to(root) and exists(old):
@@ -1024,6 +1109,7 @@ async def part(v, info, p, target, cfg, archive=None):
             )
         return
     log.info("%s P%02d · %s", bv, n, stem)
+    new_video = not exists(movie)
     stage = "建目录"
     stop = False
     try:
@@ -1132,6 +1218,10 @@ async def part(v, info, p, target, cfg, archive=None):
     if not info.get("episode_id") and key[0] == bv:
         stamp_media(movie, info.get("pubdate"))
     record(" / ".join(errors))
+    if new_video and exists(movie):
+        notifications.event("digest", "B 站", bv, title)
+    elif new_video and errors:
+        notifications.event("failure", "B 站", bv, title)
     if complete(bv):
         sql("delete from kv where key=?", ("transfer:" + bv,))
     log.info("%s P%02d · %s", bv, n, " / ".join(errors) or "已完成")
@@ -1432,6 +1522,10 @@ async def download_post(v, info, target, cfg, archive):
             return
     if len(info["pages"]) > 1:
         await try_merge(archive, info["bvid"], info["pages"], cfg)
+    if info.get("_uid") and info.get("_source") == "sub" and not info.get("episode_id"):
+        apply_retention(
+            [r for r in subscriptions() if r["uid"] == info["_uid"]], capacity_only=True
+        )
 
 
 def missing_media(pages):
@@ -1660,6 +1754,11 @@ async def process(
 async def process_locked(
     bv, target, c, cfg, seen, uid, source, batch, episode, prepared
 ):
+    if (
+        not prepared
+        and (get("transfer:" + bv) or {}).get("check_access", 0) > time.time()
+    ):
+        return
     if bv in seen or blocked(bv, uid):
         return
     seen.add(bv)
@@ -1675,6 +1774,9 @@ async def process_locked(
             log.info("%s 命中黑名单，跳过", bv)
             if prepared:
                 quick_status[bv] = "命中黑名单，已跳过"
+            return
+        if not episode and preview_only(info):
+            hold_preview(bv)
             return
         if info.get("owner", {}).get("mid"):
             put("owner:" + bv, info["owner"]["mid"])
@@ -1719,6 +1821,18 @@ async def process_locked(
                     if await v.has_favoured():
                         source = "favorite"
             parent = target / (SOURCE_NAMES[source] if source != "sub" else rel.parent)
+        if uid and source == "sub" and not prepared and not episode:
+            selected = next(
+                (r for r in subscriptions() if r["uid"] == uid and r["enabled"]), None
+            )
+            if selected and not selected.get("clear_date"):
+                since = selected.get("after") or cfg.after
+                if (
+                    since
+                    and day(info["pubdate"]) < str(since)
+                    and not complete(bv, full=False)
+                ):
+                    return
         if uid:
             # Keep existing co-author folders, avoid spawning new ones for collaborations.
             current = sql("select name from subs where uid=?", (uid,))
@@ -1785,6 +1899,7 @@ async def process_locked(
         else:
             log.info("%s 已有相同 CID 排队，跳过重复下载", bv)
     except Exception as e:
+        notifications.event("failure", "B 站", bv, bv)
         log.error("%s 处理失败 %s", bv, reason(e))
         if "风控" in reason(e):
             raise
@@ -1807,11 +1922,12 @@ async def run(sync_only, resume=False, manual=False, only_uid=None):
                     return
         if sync_only:
             return
+        selected_uids = only_uid if isinstance(only_uid, set) else {only_uid}
         sources = [s for s in subscriptions() if s["enabled"]]
         sources = [
             r
             for r in sources
-            if (not only_uid or r["uid"] == only_uid) and not blocked("", r["uid"])
+            if (not only_uid or r["uid"] in selected_uids) and not blocked("", r["uid"])
         ]
         checked = []
         seen = set()
@@ -1914,6 +2030,20 @@ async def start(sync_only=False, resume=False):
 async def launch(sync: bool = False, resume: bool = False):
     if not await start(sync, resume):
         raise HTTPException(409, "已有任务进行中")
+
+
+@app.post("/sub/check")
+async def check_selected(uids: list[int]):
+    global task
+    if busy() or manual_pending:
+        raise HTTPException(409, "已有任务进行中")
+    selected = set(uids)
+    if not selected or not selected.issubset(
+        {r["uid"] for r in subscriptions() if r["enabled"]}
+    ):
+        raise HTTPException(400, "请指定已启用的订阅")
+    task = asyncio.create_task(run(False, manual=True, only_uid=selected))
+    return {"checking": len(selected)}
 
 
 @app.post("/manual")
@@ -2078,6 +2208,10 @@ async def direct(req: Direct):
             info = await v.get_info()
             if denied(info):
                 quick_status[bv] = "命中黑名单，已跳过"
+                return
+            if preview_only(info):
+                hold_preview(bv)
+                quick_status[bv] = PREVIEW
                 return
             if info.get("redirect_url"):
                 quick_status[bv] = "番剧请使用下载设置中的番剧订阅"
@@ -2353,8 +2487,8 @@ def inventory():
     return groups
 
 
-def guard_cleanup(req):
-    if busy() or quick_tasks:
+def guard_cleanup(req, *, empty_warning=False):
+    if not empty_warning and (busy() or quick_tasks):
         raise HTTPException(409, "正在执行任务，请结束后再清理")
     origin = req.headers.get("origin")
     if origin and origin != str(req.base_url).rstrip("/"):
@@ -2428,6 +2562,83 @@ async def delete_resources(req: Request, body: CleanupConfirm):
     return erase_files(selection, files, titles)
 
 
+class RejectWarning(BaseModel):
+    token: str
+    preview: str = ""
+
+
+def rejection_files(key):
+    group = inventory().get(key)
+    if group and group["unsafe"]:
+        raise HTTPException(409, "文件路径冲突，请先核对资源清理页")
+    files = dict(group["files"]) if group else {}
+    for row in sql("select path,cid,page from parts where bvid=?", (key,)):
+        p = Path(row["path"])
+        for codec in ("HEVC", "AV1", "AVC"):
+            identity = (key, row["page"], row["cid"], None, codec)
+            tag = hashlib.sha256(
+                json.dumps(identity, sort_keys=True).encode()
+            ).hexdigest()[:32]
+            folder = p.parent / (".bilicron-bili-" + tag)
+            if folder.resolve() != folder or not folder.is_relative_to(root):
+                raise HTTPException(409, "续传路径异常")
+            if not folder.is_dir():
+                continue
+            for f in folder.iterdir():
+                if (
+                    f.is_symlink()
+                    or not f.is_file()
+                    or not f.name.startswith("stream-")
+                ):
+                    raise HTTPException(409, "续传目录有未识别文件，请先核对")
+                st = f.stat()
+                files[str(f)] = (
+                    "partial",
+                    st.st_size,
+                    st.st_dev,
+                    st.st_ino,
+                    st.st_mtime_ns,
+                )
+    return files
+
+
+@app.post("/reject-video/{key}")
+async def reject_video(key: str, body: RejectWarning, req: Request):
+    item = get("warnings", {}).get(key)
+    if (
+        not item
+        or item.get("token") != body.token
+        or item.get("line")
+        or not key.startswith("BV")
+    ):
+        raise HTTPException(409, "投稿已变化，请刷新页面")
+    if key in quick_tasks or video_lock(key).locked():
+        raise HTTPException(409, "该投稿正在处理，请稍后重试")
+    guard_cleanup(
+        req, empty_warning=not sql("select 1 from parts where bvid=?", (key,))
+    )
+    files = rejection_files(key)
+    signature = hashlib.sha256(
+        json.dumps([body.token, files], sort_keys=True).encode()
+    ).hexdigest()
+    if not body.preview:
+        return dict(
+            preview=signature, count=len(files), size=sum(x[1] for x in files.values())
+        )
+    if not secrets.compare_digest(signature, body.preview):
+        raise HTTPException(409, "文件已变化，请重新预览")
+    result = erase_files(Selection(ids=[key], mode="all"), files, {key: item["title"]})
+    put("paused_videos", [x for x in get("paused_videos", []) if x != key])
+    for name in files:
+        folder = Path(name).parent
+        if folder.name.startswith(".bilicron-bili-"):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+    return result
+
+
 def erase_files(selection, files, titles):
     staged = {}
     removed = get("removed", {})
@@ -2451,8 +2662,8 @@ def erase_files(selection, files, titles):
                     db.execute("delete from parts where bvid=?", (bv,))
                     db.execute("delete from archives where bvid=?", (bv,))
                     db.execute(
-                        "delete from kv where key in (?,?)",
-                        ("approved:" + bv, "pages:" + bv),
+                        "delete from kv where key in (?,?,?)",
+                        ("approved:" + bv, "pages:" + bv, "transfer:" + bv),
                     )
                     removed[bv] = title
                     warnings.pop(bv, None)
@@ -2509,7 +2720,11 @@ async def allow_again(req: Request, bv: str):
 
 
 def retention_candidates(rule, groups):
-    if not rule.enabled or not rule.auto_clean or blocked("", rule.uid):
+    if (
+        not rule.enabled
+        or not (rule.auto_clean or rule.capacity_gb)
+        or blocked("", rule.uid)
+    ):
         return []
     rows = sql(
         """select a.bvid from archives a
@@ -2525,8 +2740,12 @@ def retention_candidates(rule, groups):
         bv = row["bvid"]
         g = groups.get(bv)
         if g and not g["unsafe"] and not g["missing"] and complete(bv):
-            valid.append(bv)
-    return valid[rule.keep :]
+            valid.append((bv, sum(stamp[1] for stamp in g["files"].values())))
+        elif g and (g["unsafe"] or g["missing"]):
+            return []
+    return creator_rules.excess(
+        valid, rule.keep if rule.auto_clean else 0, rule.capacity_gb
+    )
 
 
 @app.post("/sub/preview")
@@ -2536,8 +2755,12 @@ async def preview_retention(rule: Sub):
     return dict(count=len(ids), titles=[groups[b]["title"] for b in ids[:5]])
 
 
-def apply_retention(checked):
-    active = [s for s in checked if s.get("auto_clean") and s.get("enabled")]
+def apply_retention(checked, capacity_only=False):
+    active = [
+        s
+        for s in checked
+        if (s.get("auto_clean") or s.get("capacity_gb", 10)) and s.get("enabled")
+    ]
     if not active or quick_tasks:
         return
     try:
@@ -2550,7 +2773,10 @@ def apply_retention(checked):
                 if r["uid"] == s["uid"]
             ):
                 continue
-            ids = retention_candidates(Sub.model_validate(s), groups)[:1000]
+            rule = Sub.model_validate(s)
+            if capacity_only:
+                rule.auto_clean = False
+            ids = retention_candidates(rule, groups)[:1000]
             if not ids:
                 continue
             selection = Selection(ids=ids, mode="all")

@@ -101,7 +101,8 @@ def test_channel_rules_and_cleanup(tmp_path, monkeypatch):
     uid = "yt:example"
     policy = rules.Rule(keep=1, exclude="广告\nAD", after="2024-01-01", mode="videos")
     assert not policy.accepts("advert", 1800000000)
-    assert not policy.accepts("电影", 1704067200)
+    assert policy.accepts("电影", 1704067200)
+    assert not policy.accepts("电影", 1704038399)
     with pytest.raises(HTTPException):
         lib.change(rules.Change(uid=uid, rule=policy))
     lib.change(rules.Change(uid=uid, rule=policy, confirm=True))
@@ -142,3 +143,17 @@ def test_youtube_type_and_cookie():
     assert types == {"abcdefghijk": "shorts"}
     text = ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\texample\n.other.com\tTRUE\t/\tTRUE\t0\tSID\tother"
     assert yt.youtube_cookies(text) == {"SID": "example"}
+
+
+def test_calendar_and_capacity():
+    from datetime import date
+
+    assert rules.month_ago(date(2024, 3, 31)) == date(2024, 2, 29)
+    assert rules.month_ago(date(2027, 1, 5)) == date(2026, 12, 5)
+    assert rules.month_ago(date(2026, 3, 31)) == date(2026, 2, 28)
+    rows = [("new", 600000000), ("middle", 400000000), ("old", 200000000)]
+    assert rules.excess(rows, 0, 1) == ["old"]
+    assert rules.excess(rows, 0, 0) == []
+    assert rules.excess(rows, 1, 1) == ["old", "middle"]
+    assert rules.excess(rows, 0, 0.6) == ["old", "middle"]
+    assert rules.excess([("big", 1100000000), *rows], 0, 1) == ["big", "old"]
